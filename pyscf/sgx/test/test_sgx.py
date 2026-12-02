@@ -231,6 +231,30 @@ class KnownValues(unittest.TestCase):
         g1 = mf1.nuc_grad_method().kernel()
         self.assertAlmostEqual(abs(g - g1).max(), 0, 8)
 
+    def test_grad_solvent_order(self):
+        # A solvent model goes on after SGX. Applied before it, the SGX gradients
+        # would come back without the solvent's terms, so that order is refused.
+        from pyscf.solvent.grad.pcm import WithSolventGrad
+        def model(r):
+            mol = gto.M(atom=f'H 0 0 0; F 0 0 {r}', unit='Bohr', basis='sto-3g', verbose=0)
+            mf = scf.RHF(mol).RIJCOSX().PCM()
+            mf.with_df.grids_level_energy = None  # the energy on the gradients' grid
+            mf.conv_tol = 1e-12
+            return mf
+        mf = model(1.8)
+        mol = mf.mol
+        self.assertRaises(NotImplementedError, scf.RHF(mol).PCM().RIJCOSX().nuc_grad_method)
+        self.assertRaises(NotImplementedError, sgx.sgx_fit(scf.RHF(mol).PCM()).nuc_grad_method)
+
+        mf.kernel()
+        mf_grad = mf.nuc_grad_method()
+        self.assertIsInstance(mf_grad, WithSolventGrad)
+        g = mf_grad.kernel()
+        # the solvent moves this component by 3e-3
+        e1 = model(1.8 + 1e-4).kernel()
+        e2 = model(1.8 - 1e-4).kernel()
+        self.assertAlmostEqual(g[1,2], (e1 - e2) / 2e-4, 7)
+
     def test_rijcosx_rsh(self):
         # a range-separated hybrid: the long-range K on the RSH copy of the SGX object, with the
         # build's state (full density, pair threshold), and no long-range J
