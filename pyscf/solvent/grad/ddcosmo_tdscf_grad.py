@@ -448,6 +448,11 @@ def tdrks_grad_elec(td_grad, x_y, singlet=True, atmlst=None,
 
         de[k] = e1
 
+    if getattr(td_grad, 'grid_response', False):
+        # the response of the XC grids (tdrks._grid_response); the VV10
+        # functionals raise above
+        de += tdrks_grad._grid_response(td_grad, oo0*2, dmz1doo, dmxpy, bool(singlet),
+                                        max_memory)[list(atmlst)]
     de += _grad_solvent(with_solvent, oo0*2, dmz1doo, dmxpy*2, singlet)
 
     log.timer('TDDFT nuclear gradients', *time0)
@@ -906,6 +911,12 @@ def tduks_grad_elec(td_grad, x_y, atmlst=None, max_memory=2000, verbose=logger.I
         de[k] -= numpy.einsum('xji,ij->x', veff1a[3,:,p0:p1], dmxmya[:,p0:p1])
         de[k] -= numpy.einsum('xji,ij->x', veff1b[3,:,p0:p1], dmxmyb[:,p0:p1])
 
+    if getattr(td_grad, 'grid_response', False):
+        # the response of the XC grids (tdrks._grid_response); the VV10
+        # functionals raise above
+        de += tdrks_grad._grid_response(
+            td_grad, (oo0a, oo0b), (dmz1dooa*.5, dmz1doob*.5), (dmxpya, dmxpyb),
+            None, max_memory)[list(atmlst)]
     dm0 = oo0a + oo0b
     dmz1doo = (dmz1dooa + dmz1doob) * .5
     dmxpy = dmxpya + dmxpyb

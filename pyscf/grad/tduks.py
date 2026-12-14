@@ -28,6 +28,7 @@ from pyscf.dft import numint
 from pyscf.grad import tdrhf as tdrhf_grad
 from pyscf.grad import tdrks as tdrks_grad
 from pyscf.scf import ucphf
+from pyscf import __config__
 
 
 #
@@ -262,6 +263,16 @@ def grad_elec(td_grad, x_y, atmlst=None, max_memory=2000, verbose=logger.INFO):
 
     if atmlst is None:
         atmlst = range(mol.natm)
+    de_grid = None
+    if td_grad.grid_response:
+        # the difference densities of each spin are dmz1doo_s / 2 (as as_dm1)
+        de_grid = tdrks_grad._grid_response(
+            td_grad, (oo0a, oo0b), (dmz1dooa*.5, dmz1doob*.5), (dmxpya, dmxpyb),
+            None, max_memory)
+        if with_nlc:
+            de_grid += tdrks_grad._vv10_grid_response(
+                td_grad, (dmz1dooa+dmz1doob)*.5, max_memory)
+        log.timer('grid response', *time1)
     offsetdic = mol.offset_nr_by_atom()
     de = numpy.zeros((len(atmlst),3))
     for k, ia in enumerate(atmlst):
@@ -296,6 +307,8 @@ def grad_elec(td_grad, x_y, atmlst=None, max_memory=2000, verbose=logger.INFO):
         de[k] -= numpy.einsum('xji,ij->x', veff1b[3,:,p0:p1], dmxmyb[:,p0:p1])
 
         de[k] += td_grad.extra_force(ia, locals())
+    if de_grid is not None:
+        de += de_grid[list(atmlst)]
 
     log.timer('TDUKS nuclear gradients', *time0)
     return de
@@ -303,11 +316,12 @@ def grad_elec(td_grad, x_y, atmlst=None, max_memory=2000, verbose=logger.INFO):
 
 # dmov, dmoo in AO-representation
 # Note spin-trace is applied for fxc, kxc
-#TODO: to include the response of grids
+# The terms of the grids (td_grad.grid_response) are those of
+# tdrks._grid_response and tdrks._vv10_grid_response.
 def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
                         with_kxc=True, max_memory=2000, nlc_terms=False):
-    '''The semilocal XC terms; nlc_terms: the caller adds those of VV10
-    (tdrks._vv10_terms), otherwise a functional with VV10 raises'''
+    '''The semilocal XC terms on fixed grids; nlc_terms: the caller adds those
+    of VV10 (tdrks._vv10_terms), otherwise a functional with VV10 raises'''
     mol = td_grad.mol
     mf = td_grad.base._scf
     grids = mf.grids
@@ -349,7 +363,9 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
         fmat_, ao_deriv = tdrks_grad._gga_eval_mat_, 2
     elif xctype == 'MGGA':
         fmat_, ao_deriv = tdrks_grad._mgga_eval_mat_, 2
-        logger.warn(td_grad, 'TDUKS-MGGA Gradients may be inaccurate due to grids response')
+        if not getattr(td_grad, 'grid_response', False):
+            logger.warn(td_grad, 'TDUKS-MGGA Gradients may be inaccurate due to grids response '
+                        '(grid_response = True adds it)')
     else:
         raise NotImplementedError(f'td-uks for functional {xc_code}')
 
@@ -401,6 +417,18 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
 
 
 class Gradients(tdrhf_grad.Gradients):
+    '''TDDFT (TDA) nuclear gradients of UKS. grid_response = True adds the response
+    of the XC (and VV10) grids, as tdrks.Gradients.'''
+
+    grid_response = getattr(__config__, 'grad_tduks_Gradients_grid_response', False)
+
+    _keys = {'grid_response'}
+
+    def dump_flags(self, verbose=None):
+        tdrhf_grad.Gradients.dump_flags(self, verbose)
+        logger.info(self, 'grid_response = %s', self.grid_response)
+        return self
+
     @lib.with_doc(grad_elec.__doc__)
     def grad_elec(self, xy, singlet=None, atmlst=None):
         return grad_elec(self, xy, atmlst, self.max_memory, self.verbose)

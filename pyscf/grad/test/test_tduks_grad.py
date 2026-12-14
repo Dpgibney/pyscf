@@ -100,6 +100,49 @@ def _check_vv10_grad(test, mol, tda=True, singlet=True, h=1e-3):
     test.assertAlmostEqual(g[0,2], (e_pm[0] - e_pm[1]) / (2*h), delta=1e-6)
     return g
 
+def _water_td(xc, coords=None, tda=True, singlet=True, charge=0, nlcgrids=(26, 110),
+              grid_response=False, state=1):
+    '''Water (charge 1: its cation, UKS) on small grids, which move with the
+    atoms: the total energy of an excited state, and without coords also its
+    gradient (with grid_response)'''
+    atom = [['O', (0, 0, 0)], ['H', (0, -0.757, 0.587)], ['H', (0, 0.757, 0.587)]]
+    mol = gto.M(atom=atom, basis='631g', charge=charge, spin=charge, verbose=0)
+    if coords is not None:
+        mol = mol.set_geom_(coords, unit='B', inplace=False)
+    mf = dft.KS(mol, xc=xc)
+    mf.grids.atom_grid = (50, 194)
+    mf.nlcgrids.atom_grid = nlcgrids
+    mf.small_rho_cutoff = 0  # the same points at each geometry
+    mf.conv_tol = 1e-12
+    mf.kernel()
+    td = mf.TDA() if tda else mf.TDDFT()
+    td.singlet = singlet
+    td.nstates = 3
+    td.conv_tol = 1e-9
+    td.kernel()
+    e = mf.e_tot + td.e[state-1]
+    if coords is not None:
+        return e
+    tdg = td.nuc_grad_method()
+    tdg.grid_response = grid_response
+    return e, tdg.kernel(state=state), mol.atom_coords()
+
+def _check_grid_response(test, xc, tda=True, singlet=True, charge=0, h=1e-3,
+                         **kwargs):
+    '''The gradient with the grid response against central differences on grids
+    that move with the atoms (O z, where the response is largest), and the
+    translational invariance it restores. Returns the grid response.'''
+    e, g, x0 = _water_td(xc, None, tda, singlet, charge, grid_response=True, **kwargs)
+    e_pm = []
+    for s in (1, -1):
+        x = x0.copy()
+        x[0,2] += s * h
+        e_pm.append(_water_td(xc, x, tda, singlet, charge, **kwargs))
+    test.assertAlmostEqual(g[0,2], (e_pm[0] - e_pm[1]) / (2*h), delta=1e-6)
+    test.assertAlmostEqual(abs(g.sum(axis=0)).max(), 0, 9)
+    g0 = _water_td(xc, None, tda, singlet, charge, grid_response=False, **kwargs)[1]
+    return g - g0
+
 class KnownValues(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -220,6 +263,21 @@ class KnownValues(unittest.TestCase):
     # H2O+, not HF+: the 2Pi ground state of HF+ breaks symmetry in UKS, its
     # first excited state moves the hole within the pi shell, and that energy
     # jumps between geometries on the same grids (B3LYP: 4e-3 Eh/Bohr off)
+    # The grid response (grid_response = True), as in test_tdrks_grad. The first
+    # excited state of H2O+ (the beta 3a1 -> 1b1 excitation into the hole) has
+    # a large one: O z is 1e-3 off without it.
+    def test_grid_response_tda(self):
+        dg = _check_grid_response(self, 'b3lyp', charge=1)
+        self.assertAlmostEqual(dg[0,2], -9.90324e-04, 8)
+
+    def test_grid_response_tddft_mgga(self):
+        dg = _check_grid_response(self, 'tpss', tda=False, charge=1)
+        self.assertTrue(abs(dg[0,2]) > 1e-4)
+
+    def test_grid_response_vv10(self):
+        dg = _check_grid_response(self, 'wb97m-v', charge=1, nlcgrids=(14, 50))
+        self.assertTrue(abs(dg[0,2]) > 1e-4)
+
     def test_tda_vv10(self):
         mol = gto.M(atom='O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587', basis='631g',
                     charge=1, spin=1, verbose=0)
