@@ -73,6 +73,31 @@ class KnownValues(unittest.TestCase):
         dip = td.transition_dipole()
         self.assertAlmostEqual(abs(dip).max(), 0, 8)
 
+    def test_min_guess(self):
+        # Uracil, planar (Cs; the ring a regular hexagon): HOMO -> LUMO is
+        # pi -> pi* (A'), S1 n -> pi* (A''). From the one-gap guess of
+        # nstates = 1 the trial space stays in A', and TDA and TDHF returned S2
+        # (0.2331743924, 0.2200413646) as converged; the kernel's own guess
+        # holds at least td.min_guess = 5 gaps. References: the lowest roots
+        # of the full matrices (SCF to 1e-12) of td.get_ab()
+        mol = gto.M(atom='''N    0.000000    1.390000  0.000000
+H    0.000000    2.400000  0.000000
+C    1.203775    0.695000  0.000000
+O    2.260326    1.305000  0.000000
+N    1.203775   -0.695000  0.000000
+H    2.078461   -1.200000  0.000000
+C    0.000000   -1.390000  0.000000
+O    0.000000   -2.610000  0.000000
+C   -1.203775   -0.695000  0.000000
+H   -2.139083   -1.235000  0.000000
+C   -1.203775    0.695000  0.000000
+H   -2.139083    1.235000  0.000000''', basis='631g', verbose=0)
+        mf = scf.RHF(mol).run(conv_tol=1e-10)
+        e = mf.TDA().kernel(nstates=1)[0]
+        self.assertAlmostEqual(e[0], 0.2134660036, 6)
+        e = mf.TDHF().kernel(nstates=1)[0]
+        self.assertAlmostEqual(e[0], 0.2076312548, 6)
+
     def test_symmetry_init_guess(self):
         mol = gto.M(atom='N 0 0 0; N 0 0 1.2', basis='631g', symmetry='D2h')
         mf = mol.RHF.run()

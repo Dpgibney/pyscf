@@ -804,10 +804,20 @@ class TDBase(lib.StreamObject):
     deg_eia_thresh = getattr(__config__, 'tdscf_rhf_TDDFT_deg_eia_thresh', 1e-3)
     # Whether to skip computing NLC response in TDDFT
     exclude_nlc = True
+    # The kernel's own guess holds the excitations of at least min_guess
+    # orbital-energy gaps (with their degenerate partners), and the solvers
+    # follow them all. One gap alone can lie in another irrep than the lowest
+    # root, and the trial space then stays in its irrep. Caffeine (Cs),
+    # wB97M-V/def2-TZVPD, nstates = 1: from HOMO->LUMO (pi->pi*, A') the
+    # solver returned S2 (5.1709 eV) as converged for S1 (4.9989 eV, n->pi*,
+    # A''); in def2-SVP Davidson block 20 did the same (GPU4PySCF). From five
+    # gaps it finds S1.
+    min_guess = getattr(__config__, 'tdscf_rhf_TDA_min_guess', 5)
 
     _keys = {
         'conv_tol', 'nstates', 'singlet', 'lindep', 'level_shift',
         'max_cycle', 'mol', 'chkfile', 'frozen', 'wfnsym', 'converged', 'e', 'xy',
+        'min_guess',
     }
 
     def __init__(self, mf, frozen=None):
@@ -1056,7 +1066,7 @@ class TDA(TDBase):
         x0sym = None
         if x0 is None:
             x0, x0sym = self.get_init_guess(
-                self._scf, self.nstates, return_symmetry=True)
+                self._scf, max(self.nstates, self.min_guess), return_symmetry=True)
         elif mol.symmetry:
             x_sym = _get_x_sym_table(self).ravel()
             x0sym = [_guess_wfnsym_id(self, x_sym, x) for x in x0]
@@ -1276,7 +1286,7 @@ class TDHF(TDBase):
         x0sym = None
         if x0 is None:
             x0, x0sym = self.get_init_guess(
-                self._scf, self.nstates, return_symmetry=True)
+                self._scf, max(self.nstates, self.min_guess), return_symmetry=True)
         elif mol.symmetry:
             x_sym = y_sym = _get_x_sym_table(self).ravel()
             x_sym = numpy.append(x_sym, y_sym)

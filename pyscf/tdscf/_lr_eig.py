@@ -30,8 +30,9 @@ from pyscf.lib.linalg_helper import _sort_elast, _outprod_to_subspace
 # vectors in 1657 s, None 21 calls with 105 vectors in 1180 s, the same
 # energies. None needs the corrections normalized before the dependence test
 # (below), or it stalls at tight conv_tol; and it follows the whole guess:
-# get_init_guess adds the excitations degenerate with its last one, and a
-# root that starts above the Ritz vectors followed is never expanded (benzene
+# get_init_guess adds the excitations degenerate with its last one, the TD
+# kernels ask it for at least min_guess gaps (rhf.TDBase), and a root that
+# starts above the Ritz vectors followed is never expanded (benzene
 # B3LYP/def2-SVP, full TDDFT, 8 states: the bright E1u pair was lost,
 # pyscf/gpu4pyscf#1105; following the 10 vectors of the guess finds it with
 # 120 vectors, block 20 with 252). GPU4PySCF has None since

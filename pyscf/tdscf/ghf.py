@@ -624,7 +624,7 @@ class TDA(TDBase):
         x0sym = None
         if x0 is None:
             x0, x0sym = self.get_init_guess(
-                self._scf, self.nstates, return_symmetry=True)
+                self._scf, max(self.nstates, self.min_guess), return_symmetry=True)
         elif mol.symmetry:
             x_sym = _get_x_sym_table(self).ravel()
             x0sym = [rhf._guess_wfnsym_id(self, x_sym, x) for x in x0]
@@ -773,7 +773,7 @@ class TDHF(TDBase):
         x0sym = None
         if x0 is None:
             x0, x0sym = self.get_init_guess(
-                self._scf, self.nstates, return_symmetry=True)
+                self._scf, max(self.nstates, self.min_guess), return_symmetry=True)
         elif mol.symmetry:
             x_sym = y_sym = _get_x_sym_table(self).ravel()
             x_sym = numpy.append(x_sym, y_sym)
