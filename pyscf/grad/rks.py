@@ -614,8 +614,10 @@ def get_nlc_vxc_full_response(ni, mol, grids, xc_code, dms, relativity=0, hermi=
             )
         egrad, Beta = _vv10nlc_grad(rho, coords, vvrho_sub,
                                     vvweights_sub, vvcoords_sub, nlc_pars)
-        # account for factor of 2 in double integration
-        exc -= 0.5 * Beta
+        # account for factor of 2 in double integration: 2 exc - Beta = Beta + F,
+        # on the points to which _vv10nlc gave an energy density (rho above its
+        # threshold, 1e-8); the others have none (exc = 0), so no weights' term
+        exc[rho[0] >= 1e-8] -= 0.5 * Beta
         # response of weights
         excsum += 2 * numpy.einsum('r,r,nxr->nx', exc, rho[0], weight1)
         # response of grids coordinates

@@ -127,6 +127,30 @@ def _water_td(xc, coords=None, tda=True, singlet=True, charge=0, nlcgrids=(26, 1
     tdg.grid_response = grid_response
     return e, tdg.kernel(state=state), mol.atom_coords()
 
+def _check_ground_state_limit(test, xc, scale=1e-7):
+    '''As in test_tdrks_grad: the TD gradient code with the amplitudes of the
+    first state of H2O+ scaled by 1e-7 against the ground-state gradient, both
+    with grid_response.'''
+    mol = gto.M(atom='O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587', basis='631g',
+                charge=1, spin=1, verbose=0)
+    mf = dft.UKS(mol, xc=xc)
+    mf.grids.atom_grid = (50, 194)
+    mf.nlcgrids.atom_grid = (26, 110)
+    mf.small_rho_cutoff = 0
+    mf.conv_tol = 1e-12
+    mf.kernel()
+    td = mf.TDA()
+    td.nstates = 1
+    td.kernel()
+    x = td.xy[0][0]
+    gs = mf.nuc_grad_method()
+    gs.grid_response = True
+    g_gs = gs.kernel()
+    tdg = td.nuc_grad_method()
+    tdg.grid_response = True
+    g_td = tdg.grad_elec(((x[0] * scale, x[1] * scale), (0, 0))) + gs.grad_nuc()
+    test.assertAlmostEqual(abs(g_td - g_gs).max(), 0, 11)
+
 def _check_grid_response(test, xc, tda=True, singlet=True, charge=0, h=1e-3,
                          **kwargs):
     '''The gradient with the grid response against central differences on grids
@@ -300,6 +324,9 @@ class KnownValues(unittest.TestCase):
         self.assertIn('    CPHF cycle 1 after ', text[0.])
         self.assertIn('    CPHF done after ', text[0.])
         self.assertAlmostEqual(abs(g[0.] - g[lib.logger.PROGRESS_AFTER]).max(), 0, 12)
+
+    def test_grid_response_ground_state_limit(self):
+        _check_ground_state_limit(self, 'wb97x-v')
 
     def test_tda_vv10(self):
         mol = gto.M(atom='O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587', basis='631g',

@@ -127,6 +127,34 @@ def _water_td(xc, coords=None, tda=True, singlet=True, charge=0, nlcgrids=(26, 1
     tdg.grid_response = grid_response
     return e, tdg.kernel(state=state), mol.atom_coords()
 
+def _check_ground_state_limit(test, xc, scale=1e-7):
+    '''The TD gradient code with the amplitudes of the first state scaled by 1e-7
+    against the ground-state gradient, both with grid_response: the terms of the
+    amplitudes are bilinear in them, so what is left are the ground state's
+    terms, here from two codes (water on small grids). For VV10
+    functionals the ground-state code's VV10 grid response
+    (grad.rks.get_nlc_vxc_full_response) gave the points below the density
+    threshold of numint._vv10nlc a term that the energy does not have, 1.7e-9.'''
+    atom = [['O', (0, 0, 0)], ['H', (0, -0.757, 0.587)], ['H', (0, 0.757, 0.587)]]
+    mol = gto.M(atom=atom, basis='631g', verbose=0)
+    mf = dft.RKS(mol, xc=xc)
+    mf.grids.atom_grid = (50, 194)
+    mf.nlcgrids.atom_grid = (26, 110)
+    mf.small_rho_cutoff = 0
+    mf.conv_tol = 1e-12
+    mf.kernel()
+    td = mf.TDA()
+    td.nstates = 1
+    td.kernel()
+    x = td.xy[0][0]
+    gs = mf.nuc_grad_method()
+    gs.grid_response = True
+    g_gs = gs.kernel()
+    tdg = td.nuc_grad_method()
+    tdg.grid_response = True
+    g_td = tdg.grad_elec((x * scale, 0), True) + gs.grad_nuc()
+    test.assertAlmostEqual(abs(g_td - g_gs).max(), 0, 11)
+
 def _check_grid_response(test, xc, tda=True, singlet=True, charge=0, h=1e-3,
                          **kwargs):
     '''The gradient with the grid response against central differences on grids
@@ -332,6 +360,9 @@ class KnownValues(unittest.TestCase):
         # the grid response are 1e-5 to 1e-4 there
         dg = _check_grid_response(self, 'wb97m-v', nlcgrids=(14, 50))
         self.assertTrue(abs(dg[0,2]) > 1e-5)
+
+    def test_grid_response_ground_state_limit(self):
+        _check_ground_state_limit(self, 'wb97x-v')
 
     def test_progress_lines(self):
         # The lines of the Krylov solver of the Z-vector equations
