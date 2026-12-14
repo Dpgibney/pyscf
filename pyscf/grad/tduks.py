@@ -96,6 +96,9 @@ def grad_elec(td_grad, x_y, atmlst=None, max_memory=2000, verbose=logger.INFO):
     rho0, vxc, fxc = ni.cache_xc_kernel(mf.mol, mf.grids, mf.xc,
                                         mo_coeff, mo_occ, spin=1)
     with_nlc = tdrks_grad._check_nlc(td_grad)
+    # the VV10 responses at the points of the two _vv10_terms below, which the
+    # grid response takes (that of rho_P is half their sum)
+    nlc_f_t = [] if td_grad.grid_response else None
     f1vo, f1oo, vxc1, k1ao = \
             _contract_xc_kernel(td_grad, mf.xc, (dmxpya,dmxpyb),
                                 (dmzooa,dmzoob), True, True, max_memory,
@@ -105,7 +108,7 @@ def grad_elec(td_grad, x_y, atmlst=None, max_memory=2000, verbose=logger.INFO):
         # its response to the difference density and its ground-state
         # potential are the same for both spins.
         f1oo_nlc, vxc1_nlc = tdrks_grad._vv10_terms(
-            td_grad, (dmzooa+dmzoob)[numpy.newaxis], True, max_memory)
+            td_grad, (dmzooa+dmzoob)[numpy.newaxis], True, max_memory, nlc_f_t)
         f1oo += f1oo_nlc[0]
         vxc1[:,1:] += vxc1_nlc
         f1oo_nlc = vxc1_nlc = None
@@ -252,7 +255,7 @@ def grad_elec(td_grad, x_y, atmlst=None, max_memory=2000, verbose=logger.INFO):
         # the symmetric parts of z1ao, as fxcz1)
         dmz = z1ao[0] + z1ao[1]
         fxcz1 += tdrks_grad._vv10_terms(td_grad, ((dmz+dmz.T)*.5)[numpy.newaxis],
-                                        False, max_memory)[0][0]
+                                        False, max_memory, nlc_f_t)[0][0]
         dmz = None
 
     veff1[:,0] += vxc1[:,1:]
@@ -270,8 +273,10 @@ def grad_elec(td_grad, x_y, atmlst=None, max_memory=2000, verbose=logger.INFO):
             td_grad, (oo0a, oo0b), (dmz1dooa*.5, dmz1doob*.5), (dmxpya, dmxpyb),
             None, max_memory)
         if with_nlc:
+            # rho_P = rho[dmzooa + dmzoob + the symmetric part of z1ao_a + z1ao_b] / 2
+            f_t = [(x[0] + y[0]) * .5 for x, y in zip(*nlc_f_t)]
             de_grid += tdrks_grad._vv10_grid_response(
-                td_grad, (dmz1dooa+dmz1doob)*.5, max_memory)
+                td_grad, (dmz1dooa+dmz1doob)*.5, max_memory, f_t)
         log.timer('grid response', *time1)
     offsetdic = mol.offset_nr_by_atom()
     de = numpy.zeros((len(atmlst),3))

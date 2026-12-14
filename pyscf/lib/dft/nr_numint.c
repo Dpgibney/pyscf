@@ -1124,6 +1124,199 @@ void VXC_vv10nlc_hessian_eval_f_t(double* __restrict__ f_rho_t, double* __restri
 }
 }
 
+/* The source part of the VV10 response of one trial density: the f_rho_t of VXC_vv10nlc_hessian_eval_f_t with the
+ * derivatives at the other point of each pair alone. For each point i
+ *     F_i = sum_j Phi_ij (a_j - (r_ij^2 b_j + c_j) (1/g_ji + 1/(g_ij + g_ji))),
+ *     Phi_ij = -1.5 / (g_ij g_ji (g_ij + g_ji)),   g_ij = omega_i r_ij^2 + kappa_i,
+ * with a_j = w_j rho_t,j, b_j = w_j rho_j (domega_drho_j rho_t,j + domega_dgamma_j gamma_t,j) and
+ * c_j = w_j rho_j dkappa_drho_j rho_t,j: rho_i F_i is the change of rho_i E_i (E of
+ * VXC_vv10nlc_hessian_eval_UWABCE) with the trial density at the other points, which the grid response of the
+ * TDDFT gradients takes. One point set, each pair once with one division, in the blocks and round-robin rounds
+ * of VXC_vv10nlc_sym (the sums in the same order for any number of threads). */
+typedef struct {
+        double *x, *y, *z, *om, *ka, *a, *b, *c;
+        int n;  // padded length
+} VV10SourcePoints;
+
+static VV10SourcePoints vv10_source_points(const double *coords, const double *omega, const double *kappa,
+                                           const double *a, const double *b, const double *c, int n)
+{
+        VV10SourcePoints p;
+        int npad = (n + VV10_BLK - 1) / VV10_BLK * VV10_BLK;
+        double *buf = malloc(sizeof(double) * npad * 8 + 1);
+        int i;
+        p.n = npad;
+        p.x = buf;
+        p.y = p.x + npad;
+        p.z = p.y + npad;
+        p.om = p.z + npad;
+        p.ka = p.om + npad;
+        p.a = p.ka + npad;
+        p.b = p.a + npad;
+        p.c = p.b + npad;
+        for (i = 0; i < n; i++) {
+                p.x[i] = coords[i*3+0];
+                p.y[i] = coords[i*3+1];
+                p.z[i] = coords[i*3+2];
+                p.om[i] = omega[i];
+                p.ka[i] = kappa[i];
+                p.a[i] = a[i];
+                p.b[i] = b[i];
+                p.c[i] = c[i];
+        }
+        for (; i < npad; i++) {
+                p.x[i] = 0;
+                p.y[i] = 0;
+                p.z[i] = 0;
+                p.om[i] = 0;
+                p.ka[i] = 1;
+                p.a[i] = 0;
+                p.b[i] = 0;
+                p.c[i] = 0;
+        }
+        return p;
+}
+
+/* the pairs of blocks A and B (A != B), each once: block A gets the sums over j in B and block B those over i
+ * in A (as vv10_tile) */
+static void vv10_source_tile(VV10SourcePoints *p, double *restrict f, int A, int B)
+{
+        const int ia = A * VV10_BLK;
+        const int jb = B * VV10_BLK;
+        double *restrict xb = p->x + jb;
+        double *restrict yb = p->y + jb;
+        double *restrict zb = p->z + jb;
+        double *restrict omb = p->om + jb;
+        double *restrict kab = p->ka + jb;
+        double *restrict ab = p->a + jb;
+        double *restrict bb = p->b + jb;
+        double *restrict cb = p->c + jb;
+        double *restrict fb = f + jb;
+        for (int i = ia; i < ia + VV10_BLK; i++) {
+                const double xi = p->x[i];
+                const double yi = p->y[i];
+                const double zi = p->z[i];
+                const double omi = p->om[i];
+                const double kai = p->ka[i];
+                const double ai = p->a[i];
+                const double bi = p->b[i];
+                const double ci = p->c[i];
+                double fi[VV10_LANES] = {0};
+                for (int j0 = 0; j0 < VV10_BLK; j0 += VV10_LANES) {
+#pragma GCC ivdep
+                        for (int l = 0; l < VV10_LANES; l++) {
+                                int j = j0 + l;
+                                double dx = xb[j] - xi;
+                                double dy = yb[j] - yi;
+                                double dz = zb[j] - zi;
+                                double r2 = dx*dx + dy*dy + dz*dz;
+                                double gi = r2 * omi + kai;
+                                double gj = r2 * omb[j] + kab[j];
+                                double gt = gi + gj;
+                                double d = 1. / (gi * gj * gt);
+                                double d2 = d * d;
+                                fi[l] += ab[j] * d - (r2 * bb[j] + cb[j]) * d2 * gi * (gj + gt);
+                                fb[j] += ai * d - (r2 * bi + ci) * d2 * gj * (gi + gt);
+                        }
+                }
+                double F = 0;
+                for (int l = 0; l < VV10_LANES; l++) {
+                        F += fi[l];
+                }
+                f[i] += F;
+        }
+}
+
+/* the pairs within block A, as ordered pairs (the point itself included) */
+static void vv10_source_diag(VV10SourcePoints *p, double *f, int A)
+{
+        const int i0 = A * VV10_BLK;
+        double *restrict xb = p->x + i0;
+        double *restrict yb = p->y + i0;
+        double *restrict zb = p->z + i0;
+        double *restrict omb = p->om + i0;
+        double *restrict kab = p->ka + i0;
+        double *restrict ab = p->a + i0;
+        double *restrict bb = p->b + i0;
+        double *restrict cb = p->c + i0;
+        for (int i = i0; i < i0 + VV10_BLK; i++) {
+                const double xi = p->x[i];
+                const double yi = p->y[i];
+                const double zi = p->z[i];
+                const double omi = p->om[i];
+                const double kai = p->ka[i];
+                double fi[VV10_LANES] = {0};
+                for (int j0 = 0; j0 < VV10_BLK; j0 += VV10_LANES) {
+#pragma GCC ivdep
+                        for (int l = 0; l < VV10_LANES; l++) {
+                                int j = j0 + l;
+                                double dx = xb[j] - xi;
+                                double dy = yb[j] - yi;
+                                double dz = zb[j] - zi;
+                                double r2 = dx*dx + dy*dy + dz*dz;
+                                double gi = r2 * omi + kai;
+                                double gj = r2 * omb[j] + kab[j];
+                                double gt = gi + gj;
+                                double d = 1. / (gi * gj * gt);
+                                fi[l] += ab[j] * d - (r2 * bb[j] + cb[j]) * d * d * gi * (gj + gt);
+                        }
+                }
+                double F = 0;
+                for (int l = 0; l < VV10_LANES; l++) {
+                        F += fi[l];
+                }
+                f[i] += F;
+        }
+}
+
+void VXC_vv10nlc_hessian_eval_f_t_source(double *F, const double *coords, const double *omega,
+                                         const double *kappa, const double *a, const double *b,
+                                         const double *c, int ngrids)
+{
+        if (ngrids <= 0) {
+                return;
+        }
+        VV10SourcePoints p = vv10_source_points(coords, omega, kappa, a, b, c, ngrids);
+        const int nb = p.n / VV10_BLK;
+        const int m = nb + (nb & 1);  // with a dummy block for odd nb
+        double *f = calloc(p.n + 1, sizeof(double));
+        // the progress counter counts the pairs of blocks
+        _vv10_hess_done = 0;
+        _vv10_hess_total = nb + nb * (nb - 1) / 2;
+#pragma omp parallel
+{
+#pragma omp for schedule(static)
+        for (int A = 0; A < nb; A++) {
+                vv10_source_diag(&p, f, A);
+#pragma omp atomic
+                _vv10_hess_done += 1;
+        }
+        for (int r = 0; r < m - 1; r++) {
+#pragma omp for schedule(static)
+                for (int k = 0; k < m / 2; k++) {
+                        int A, B;
+                        if (k == 0) {
+                                A = m - 1;
+                                B = r;
+                        } else {
+                                A = (r + k) % (m - 1);
+                                B = (r - k + m - 1) % (m - 1);
+                        }
+                        if (A < nb && B < nb) {
+                                vv10_source_tile(&p, f, A, B);
+#pragma omp atomic
+                                _vv10_hess_done += 1;
+                        }
+                }
+        }
+}
+        for (int i = 0; i < ngrids; i++) {
+                F[i] = f[i] * -1.5;
+        }
+        free(f);
+        free(p.x);
+}
+
 /* The grid response of E, U and W: for each point i and atom B, the sum over the points j of the pairs with
  * one point on B. One pass over j per i: each pair adds to its atoms' sums (acc[atom of j]); for the atom of i
  * the sum is over all points outside it. */
