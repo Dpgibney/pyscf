@@ -49,6 +49,57 @@ def tearDownModule():
     global mol, mf_lda, mf_gga
     del mol, mf_lda, mf_gga
 
+def _fixed_grids(mf, grids):
+    '''Give mf.grids and mf.nlcgrids the points and weights of other grids
+    (those of another geometry), to keep as they are'''
+    for g, (coords, weights) in zip((mf.grids, mf.nlcgrids), grids):
+        g.coords = coords
+        g.weights = weights
+        g.non0tab = g.screen_index = g.make_mask(mf.mol, coords)
+
+def _wb97mv_td(mol, tda=True, singlet=True, state=1, grids=None):
+    '''The total energy of an excited state of wB97M-V; without grids also
+    its gradient and the grids (points and weights), with grids on those.
+    With exclude_nlc = True (the default) the excitation energies have no VV10
+    kernel; the ground-state energy has the VV10 energy.'''
+    mf = dft.KS(mol, xc='wb97m-v')
+    mf.grids.atom_grid = (99, 590)
+    mf.nlcgrids.atom_grid = (50, 194)
+    if grids is not None:
+        _fixed_grids(mf, grids)
+    mf.conv_tol = 1e-12
+    mf.kernel()
+    td = mf.TDA() if tda else mf.TDDFT()
+    td.singlet = singlet
+    td.nstates = 3
+    # The differences at h = 1e-3 need the energies to ~1e-10 Eh
+    td.conv_tol = 1e-9
+    td.kernel()
+    e = mf.e_tot + td.e[state-1]
+    if grids is not None:
+        return e
+    grids = [(g.coords, g.weights) for g in (mf.grids, mf.nlcgrids)]
+    return e, td.nuc_grad_method().kernel(state=state), grids
+
+def _check_vv10_grad(test, mol, tda=True, singlet=True, h=1e-3):
+    '''The analytic excited-state gradient of wB97M-V against central finite
+    differences of the total energy along the bond (h in Bohr) on the grids of
+    the reference geometry. The excited-state gradients have no grid response:
+    they are the derivatives of the energy on fixed grids. Against differences
+    on grids that move with the atoms they are off by that response, which
+    can be large: 6e-4 Eh/Bohr for O in the first excited state of H2O+ (UKS,
+    B3LYP, (99,590) grids).'''
+    e, g, grids = _wb97mv_td(mol, tda, singlet)
+    x0 = mol.atom_coords()
+    e_pm = []
+    for s in (1, -1):
+        x = x0.copy()
+        x[0,2] += s * h
+        e_pm.append(_wb97mv_td(mol.set_geom_(x, unit='B', inplace=False), tda, singlet,
+                               grids=grids))
+    test.assertAlmostEqual(g[0,2], (e_pm[0] - e_pm[1]) / (2*h), delta=1e-6)
+    return g
+
 class KnownValues(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -202,6 +253,29 @@ class KnownValues(unittest.TestCase):
         e1 = smf(mol.set_geom_("H; H 1 1.001"))[2]
         e2 = smf(mol.set_geom_("H; H 1 0.999"))[2]
         self.assertAlmostEqual((e1-e2)/0.002*lib.param.BOHR, g[1,0], 4)
+
+    # The gradients of VV10 functionals: the VV10 potential of the ground-state
+    # Fock matrix (in the energy-weighted terms, the Z-vector equations and the
+    # derivatives of the potential). These raised NotImplementedError.
+    def test_tda_singlet_vv10(self):
+        mol = gto.M(atom='H 0 0 1.804; F 0 0 0', unit='B', basis='631g', verbose=0)
+        _check_vv10_grad(self, mol, tda=True, singlet=True)
+
+    def test_tda_triplet_vv10(self):
+        mol = gto.M(atom='H 0 0 1.804; F 0 0 0', unit='B', basis='631g', verbose=0)
+        _check_vv10_grad(self, mol, tda=True, singlet=False)
+
+    def test_tddft_vv10(self):
+        mol = gto.M(atom='H 0 0 1.804; F 0 0 0', unit='B', basis='631g', verbose=0)
+        _check_vv10_grad(self, mol, tda=False, singlet=True)
+
+    def test_vv10_kernel_not_implemented(self):
+        mf = dft.RKS(mol, xc='wb97m-v').run()
+        td = mf.TDA()
+        td.exclude_nlc = False
+        td.kernel(nstates=3)
+        with self.assertRaises(NotImplementedError):
+            td.nuc_grad_method().kernel(state=1)
 
 
 if __name__ == "__main__":

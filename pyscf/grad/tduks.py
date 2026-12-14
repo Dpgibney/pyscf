@@ -94,9 +94,20 @@ def grad_elec(td_grad, x_y, atmlst=None, max_memory=2000, verbose=logger.INFO):
     # fxc since rho0 is passed to fxc function.
     rho0, vxc, fxc = ni.cache_xc_kernel(mf.mol, mf.grids, mf.xc,
                                         mo_coeff, mo_occ, spin=1)
+    with_nlc = tdrks_grad._check_nlc(td_grad)
     f1vo, f1oo, vxc1, k1ao = \
             _contract_xc_kernel(td_grad, mf.xc, (dmxpya,dmxpyb),
-                                (dmzooa,dmzoob), True, True, max_memory)
+                                (dmzooa,dmzoob), True, True, max_memory,
+                                nlc_terms=with_nlc)
+    if with_nlc:
+        # As in tdrks.grad_elec. VV10 is a functional of the total density:
+        # its response to the difference density and its ground-state
+        # potential are the same for both spins.
+        f1oo_nlc, vxc1_nlc = tdrks_grad._vv10_terms(
+            td_grad, (dmzooa+dmzoob)[numpy.newaxis], True, max_memory)
+        f1oo += f1oo_nlc[0]
+        vxc1[:,1:] += vxc1_nlc
+        f1oo_nlc = vxc1_nlc = None
 
     if ni.libxc.is_hybrid_xc(mf.xc):
         dm = (dmzooa, dmxpya+dmxpya.T, dmxmya-dmxmya.T,
@@ -143,7 +154,9 @@ def grad_elec(td_grad, x_y, atmlst=None, max_memory=2000, verbose=logger.INFO):
         veff0moma = numpy.zeros((nmoa,nmoa))
         veff0momb = numpy.zeros((nmob,nmob))
 
-    vresp = mf.gen_response(hermi=1, with_nlc=not td_grad.base.exclude_nlc)
+    # The orbital response of the ground state has the VV10 kernel whether or
+    # not the excitation energies have it (exclude_nlc).
+    vresp = mf.gen_response(hermi=1, with_nlc=True)
     def fvind(x):
         dm1 = numpy.empty((2,nao,nao))
         xa = x[0,:nvira*nocca].reshape(nvira,nocca)
@@ -232,7 +245,14 @@ def grad_elec(td_grad, x_y, atmlst=None, max_memory=2000, verbose=logger.INFO):
         veff1[:,:3] = vj[0] + vj[1]
 
     fxcz1 = _contract_xc_kernel(td_grad, mf.xc, z1ao, None,
-                                False, False, max_memory)[0]
+                                False, False, max_memory, nlc_terms=with_nlc)[0]
+    if with_nlc:
+        # the VV10 response of the orbital response (of the total density of
+        # the symmetric parts of z1ao, as fxcz1)
+        dmz = z1ao[0] + z1ao[1]
+        fxcz1 += tdrks_grad._vv10_terms(td_grad, ((dmz+dmz.T)*.5)[numpy.newaxis],
+                                        False, max_memory)[0][0]
+        dmz = None
 
     veff1[:,0] += vxc1[:,1:]
     veff1[:,1] +=(f1oo[:,1:] + fxcz1[:,1:] + k1ao[:,1:]*2)*2 # *2 for dmz1doo+dmz1oo.T
@@ -285,7 +305,9 @@ def grad_elec(td_grad, x_y, atmlst=None, max_memory=2000, verbose=logger.INFO):
 # Note spin-trace is applied for fxc, kxc
 #TODO: to include the response of grids
 def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
-                        with_kxc=True, max_memory=2000):
+                        with_kxc=True, max_memory=2000, nlc_terms=False):
+    '''The semilocal XC terms; nlc_terms: the caller adds those of VV10
+    (tdrks._vv10_terms), otherwise a functional with VV10 raises'''
     mol = td_grad.mol
     mf = td_grad.base._scf
     grids = mf.grids
@@ -331,10 +353,8 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
     else:
         raise NotImplementedError(f'td-uks for functional {xc_code}')
 
-    if mf.do_nlc():
-        raise NotImplementedError("TDDFT gradient with NLC contribution is not supported yet. "
-                                  "Please set exclude_nlc field of tdscf object to True, "
-                                  "which will turn off NLC contribution in the whole TDDFT calculation.")
+    if mf.do_nlc() and not nlc_terms:
+        raise NotImplementedError('The VV10 (NLC) terms of these gradients are not implemented')
 
     for ao, mask, weight, coords \
             in ni.block_loop(mol, grids, nao, ao_deriv, max_memory):

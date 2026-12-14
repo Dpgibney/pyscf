@@ -78,9 +78,20 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None,
     ni = mf._numint
     ni.libxc.test_deriv_order(mf.xc, 3, raise_error=True)
     omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, mol.spin)
+    with_nlc = _check_nlc(td_grad)
     f1vo, f1oo, vxc1, k1ao = \
             _contract_xc_kernel(td_grad, mf.xc, dmxpy,
-                                dmzoo, True, True, singlet, max_memory)
+                                dmzoo, True, True, singlet, max_memory,
+                                nlc_terms=with_nlc)
+    if with_nlc:
+        # The VV10 response of the difference density (of the total density
+        # 2 dmzoo, as f1oo) and the derivatives of the ground-state VV10
+        # potential (as vxc1), see _vv10_terms
+        f1oo_nlc, vxc1_nlc = _vv10_terms(td_grad, dmzoo[numpy.newaxis]*2, True,
+                                         max_memory)
+        f1oo += f1oo_nlc[0]
+        vxc1[1:] += vxc1_nlc
+        f1oo_nlc = vxc1_nlc = None
 
     if ni.libxc.is_hybrid_xc(mf.xc):
         dm = (dmzoo, dmxpy+dmxpy.T, dmxmy-dmxmy.T)
@@ -114,9 +125,10 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None,
         wvo += numpy.einsum('ac,ai->ci', veff0mop[nocc:,nocc:], xpy) * 2
         veff0mom = numpy.zeros((nmo,nmo))
 
-    # set singlet=None, generate function for CPHF type response kernel
-    vresp = mf.gen_response(singlet=None, hermi=1,
-                            with_nlc=not td_grad.base.exclude_nlc)
+    # set singlet=None, generate function for CPHF type response kernel.
+    # The orbital response of the ground state has the VV10 kernel whether or
+    # not the excitation energies have it (exclude_nlc).
+    vresp = mf.gen_response(singlet=None, hermi=1, with_nlc=True)
     def fvind(x):
         dm = reduce(numpy.dot, (orbv, x.reshape(nvir,nocc)*2, orbo.T))
         v1ao = vresp(dm+dm.T)
@@ -180,7 +192,13 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None,
             veff1[:2] = vj[:2] * 2
 
     fxcz1 = _contract_xc_kernel(td_grad, mf.xc, z1ao, None,
-                                False, False, True, max_memory)[0]
+                                False, False, True, max_memory,
+                                nlc_terms=with_nlc)[0]
+    if with_nlc:
+        # the VV10 response of the orbital response (of the total density
+        # z1ao + z1ao^T, as fxcz1)
+        fxcz1 += _vv10_terms(td_grad, (z1ao+z1ao.T)[numpy.newaxis], False,
+                             max_memory)[0][0]
 
     veff1[0] += vxc1[1:]
     veff1[1] +=(f1oo[1:] + fxcz1[1:] + k1ao[1:]*2)*2 # *2 for dmz1doo+dmz1oo.T
@@ -226,7 +244,10 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None,
 # Note spin-trace is applied for fxc, kxc
 #TODO: to include the response of grids
 def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
-                        with_kxc=True, singlet=True, max_memory=2000):
+                        with_kxc=True, singlet=True, max_memory=2000,
+                        nlc_terms=False):
+    '''The semilocal XC terms; nlc_terms: the caller adds those of VV10
+    (_vv10_terms), otherwise a functional with VV10 raises'''
     mol = td_grad.mol
     mf = td_grad.base._scf
     grids = mf.grids
@@ -271,10 +292,8 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
     else:
         raise NotImplementedError(f'td-rks for functional {xc_code}')
 
-    if mf.do_nlc():
-        raise NotImplementedError("TDDFT gradient with NLC contribution is not supported yet. "
-                                  "Please set exclude_nlc field of tdscf object to True, "
-                                  "which will turn off NLC contribution in the whole TDDFT calculation.")
+    if mf.do_nlc() and not nlc_terms:
+        raise NotImplementedError('The VV10 (NLC) terms of these gradients are not implemented')
 
     if singlet:
         for ao, mask, weight, coords \
@@ -352,6 +371,85 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
     if v1ao is not None: v1ao[1:] *= -1
     if k1ao is not None: k1ao[1:] *= -1
     return f1vo, f1oo, v1ao, k1ao
+
+def _check_nlc(td_grad):
+    '''Whether the gradients take the VV10 terms of _vv10_terms. Raises where the
+    excitation energies have the VV10 kernel (exclude_nlc = False): the terms of
+    that kernel (its derivatives) are not implemented.'''
+    if not td_grad.base._scf.do_nlc():
+        return False
+    if not td_grad.base.exclude_nlc:
+        raise NotImplementedError(
+            'TDDFT gradients with the VV10 kernel in the excitation energies '
+            '(exclude_nlc = False) are not implemented. With exclude_nlc = True '
+            '(the default), the gradients include the VV10 terms of the '
+            'ground-state Fock matrix.')
+    return True
+
+def _vv10_terms(td_grad, dms, with_vxc=False, max_memory=2000):
+    '''The VV10 terms of the gradients of excitation energies whose kernel leaves
+    VV10 out (exclude_nlc). The orbital energies still come from the ground-state
+    Fock matrix with the VV10 potential, so the orbital response (the Z-vector,
+    its right-hand side, the energy-weighted density) and the derivative of that
+    Fock matrix, contracted with the relaxed density, have VV10 terms; the VV10
+    kernel's own derivative does not enter. On mf.nlcgrids, in the form of
+    _contract_xc_kernel's f1oo and v1ao:
+
+    Returns (f, vxc1): f[k,0] the VV10 response matrix of the total density
+    change dms[k] (symmetric) and f[k,1:] its AO derivatives, with the minus sign
+    of the nuclear derivatives; with_vxc, vxc1 [3,nao,nao] the AO derivatives of
+    the ground-state VV10 potential (grad.rks.get_nlc_vxc), otherwise None.
+    '''
+    from pyscf.hessian import rks as rks_hess
+    mol = td_grad.mol
+    mf = td_grad.base._scf
+    ni = mf._numint
+    nao = mol.nao
+    grids = mf.nlcgrids
+    if grids.coords is None:
+        grids.build(with_non0tab=True)
+    dm0 = numpy.asarray(mf.make_rdm1())
+    if dm0.ndim == 3:  # the total density of UKS
+        dm0 = dm0[0] + dm0[1]
+    vxc1 = None
+    if with_vxc:
+        if ni.libxc.is_nlc(mf.xc):
+            xc = mf.xc
+        else:
+            xc = mf.nlc
+        vxc1 = rks_grad.get_nlc_vxc(ni, mol, grids, xc, dm0, max_memory=max_memory)[1]
+
+    # The response potentials of the dms, as hessian.rks.get_vnlc_resp1, on all
+    # points, then their matrices and the AO derivatives of these
+    dms = numpy.asarray(dms, dtype=numpy.double).reshape(-1,nao,nao)
+    nset = len(dms)
+    vv = rks_hess._vv10_hess_data(mf, mol, dm0, max_memory, grids)
+    mask = vv.mask
+    fused = numint._fused_xc(ni, mol, grids, nao, 'GGA', max_memory, (dms,),
+                             radial_cache=False)
+    rho1 = rks_hess._vv10_rho(ni, mol, grids, dms, 1, max_memory, fused)
+    rho_t = rho1[:,0,mask]
+    nabla_rho_t = rho1[:,1:4,mask]
+    rho1 = None
+    # The factor of 2 before the gamma_j^t term in equation (22)
+    gamma_t = 2 * numpy.einsum('ig,tig->tg', vv.nabla_rho, nabla_rho_t)
+    f_rho_t, f_gamma_t = vv.f_t(rho_t, gamma_t)
+    rho_t = gamma_t = None
+    wv = numpy.zeros((nset, 4, vv.ngrids_full))
+    wv[:,0,mask] = f_rho_t * vv.weights
+    wv[:,1:4,mask] = (vv.nabla_rho * f_gamma_t[:,numpy.newaxis]
+                      + nabla_rho_t * vv.f_gamma) * (2 * vv.weights)
+    f_rho_t = f_gamma_t = nabla_rho_t = None
+    v = numpy.zeros((nset, nao, nao))
+    # (halves wv[:,0], as the AO derivatives below take it)
+    rks_hess._vv10_vmat_(ni, mol, grids, wv, v, max_memory, fused)
+    g = numpy.zeros((nset, 3, nao, nao))
+    rks_hess._vv10_dot_terms(ni, mol, grids, wv, 'grad', g, max_memory, fused)
+    f = numpy.empty((nset, 4, nao, nao))
+    f[:,0] = v + v.transpose(0,2,1)
+    # - sign because nabla_X = -nabla_x
+    f[:,1:] = -g
+    return f, vxc1
 
 def _lda_eval_mat_(mol, vmat, ao, wv, mask, shls_slice, ao_loc):
     aow = numint._scale_ao(ao[0], wv[0])
