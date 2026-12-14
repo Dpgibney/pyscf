@@ -21,8 +21,25 @@ from pyscf.lib import logger
 from pyscf.lib.exceptions import LinearDependencyError
 from pyscf.lib.linalg_helper import _sort_elast, _outprod_to_subspace
 
-# Add at most 20 states in each iteration
-MAX_SPACE_INC = 20
+# The number of trial vectors added in each iteration at most by eigh (TDA)
+# and real_eig (full TDDFT of real orbitals). None: as many as roots are
+# sought, or as the initial guess has if more. A larger number adds the
+# corrections of Ritz vectors above the roots too: fewer cycles, many more
+# vectors, each a column of the response's J/K builds. caffeine/def2-TZVPD,
+# wB97M-V TDA, 5 states, conv_tol 1e-5 (10 threads): 20 took 16 calls with 284
+# vectors in 1657 s, None 21 calls with 105 vectors in 1180 s, the same
+# energies. None needs the corrections normalized before the dependence test
+# (below), or it stalls at tight conv_tol; and it follows the whole guess:
+# get_init_guess adds the excitations degenerate with its last one, and a
+# root that starts above the Ritz vectors followed is never expanded (benzene
+# B3LYP/def2-SVP, full TDDFT, 8 states: the bright E1u pair was lost,
+# pyscf/gpu4pyscf#1105; following the 10 vectors of the guess finds it with
+# 120 vectors, block 20 with 252). GPU4PySCF has None since
+# pyscf/gpu4pyscf#704.
+MAX_SPACE_INC = None
+# The same for eig (complex orbitals: GHF, k-points), which keeps 20: on the
+# random RPA problem of test_lr_eig.py it finds a spurious root with nstates.
+MAX_SPACE_INC_EIG = 20
 
 def eigh(aop, x0, precond, tol_residual=1e-5, lindep=1e-12, nroots=1,
          x0sym=None, pick=None, max_cycle=50, max_memory=MAX_MEMORY,
@@ -79,7 +96,7 @@ def eigh(aop, x0, precond, tol_residual=1e-5, lindep=1e-12, nroots=1,
 
     x0_size = x0.shape[1]
     if MAX_SPACE_INC is None:
-        space_inc = nroots
+        space_inc = max(nroots, len(x0))
     else:
         # Adding too many trial bases in each iteration may cause larger errors
         space_inc = max(nroots, min(MAX_SPACE_INC, x0_size//2))
@@ -103,9 +120,13 @@ def eigh(aop, x0, precond, tol_residual=1e-5, lindep=1e-12, nroots=1,
 
     for icyc in range(max_cycle):
         xt, xt_idx = _qr(xt, lindep)
-        # Generate at most space_inc trial vectors
-        xt = xt[:space_inc]
-        xt_idx = xt_idx[:space_inc]
+        # Generate at most space_inc trial vectors. The first cycle takes the
+        # whole guess (GPU4PySCF since #731): corrections keep the irreps of
+        # their roots, so an irrep cut from the guess never enters the trial
+        # space (N2/6-31G, one state: the lowest triplet, B1u, was missed).
+        if icyc > 0:
+            xt = xt[:space_inc]
+            xt_idx = xt_idx[:space_inc]
 
         row0 = len(xs)
         axt = aop(xt)
@@ -195,11 +216,20 @@ def eigh(aop, x0, precond, tol_residual=1e-5, lindep=1e-12, nroots=1,
                       icyc, len(xs), max_dx_norm, e, de[ide])
             break
 
-        # remove subspace linear dependency
+        # remove subspace linear dependency. Each correction is normalized
+        # before its projection, so that lindep measures how much of it lies
+        # outside the trial space. Its length follows the residual: tested
+        # unnormalized, independent corrections were dropped once |r| fell
+        # below about sqrt(lindep), and tight convergence stalled.
         for k, xk in enumerate(xt):
             if dx_norm[k] > tol_residual:
                 xt[k] = precond(xk, e[0])
-        xt -= xs.conj().dot(xt.T).T.dot(xs)
+                norm = np.linalg.norm(xt[k])
+                if norm > 0:
+                    xt[k] /= norm
+        # One projection leaves overlaps of about eps/xt_norm with xs
+        for _ in range(2):
+            xt -= xs.conj().dot(xt.T).T.dot(xs)
         xt_norm = np.linalg.norm(xt, axis=1)
 
         remaining = []
@@ -284,11 +314,11 @@ def eig(aop, x0, precond, tol_residual=1e-5, nroots=1, x0sym=None, pick=None,
         x0 = x0[None,:]
     x0 = np.asarray(x0)
     x0_size = x0.shape[1]
-    if MAX_SPACE_INC is None:
-        space_inc = nroots
+    if MAX_SPACE_INC_EIG is None:
+        space_inc = max(nroots, len(x0))
     else:
         # Adding too many trial bases in each iteration may introduce more errors
-        space_inc = max(nroots, min(MAX_SPACE_INC, x0_size//4))
+        space_inc = max(nroots, min(MAX_SPACE_INC_EIG, x0_size//4))
 
     max_space = int(max_memory*1e6/8/(2*x0_size) / 2 - space_inc)
     if max_space < nroots * 4 < x0_size:
@@ -423,20 +453,25 @@ def eig(aop, x0, precond, tol_residual=1e-5, nroots=1, x0sym=None, pick=None,
                       icyc, len(xs), max_dx_norm, e, de[ide])
             break
 
-        # remove subspace linear dependency
+        # remove subspace linear dependency (corrections normalized first, see
+        # eigh)
         for k, xk in enumerate(xt):
             if dx_norm[k] > tol_residual:
                 xt[k] = precond(xk, e[0])
+                norm = np.linalg.norm(xt[k])
+                if norm > 0:
+                    xt[k] /= norm
 
-        xt -= xs.conj().dot(xt.T).T.dot(xs)
-        c = _conj_dot(xs, xt)
-        xt[:,:half_size] -= c.T.dot(xs[:,half_size:].conj())
-        xt[:,half_size:] -= c.T.dot(xs[:,:half_size].conj())
+        for _ in range(2):
+            xt -= xs.conj().dot(xt.T).T.dot(xs)
+            c = _conj_dot(xs, xt)
+            xt[:,:half_size] -= c.T.dot(xs[:,half_size:].conj())
+            xt[:,half_size:] -= c.T.dot(xs[:,:half_size].conj())
 
         # Remove quasi linearly dependent bases, as they cause more numerical
         # errors in _symmetric_orth
         xt_norm = np.linalg.norm(xt, axis=1)
-        xt_to_keep = (dx_norm > tol_residual) & (xt_norm > max(lindep**.5, tol_residual))
+        xt_to_keep = (dx_norm > tol_residual) & (xt_norm > lindep**.5)
         xt = xt[xt_to_keep]
         if len(xt) > 0:
             xt /= xt_norm[xt_to_keep, None]
@@ -532,7 +567,7 @@ def real_eig(aop, x0, precond, tol_residual=1e-5, nroots=1, x0sym=None, pick=Non
     W = x0[:,A_size:]
     x0 = (V, W)
     if MAX_SPACE_INC is None:
-        space_inc = nroots
+        space_inc = max(nroots, len(V))
     else:
         # Adding too many trial bases in each iteration may cause larger errors
         space_inc = max(nroots, min(MAX_SPACE_INC, A_size//2))
@@ -702,6 +737,11 @@ def real_eig(aop, x0, precond, tol_residual=1e-5, nroots=1, x0sym=None, pick=Non
 
         r_index = r_norms > tol_residual
         XY_new = precond(np.vstack([R_x[:,r_index], R_y[:,r_index]]).T, w[r_index])
+        # Normalized, so that the lindep test of VW_Gram_Schmidt_fill_holder
+        # does not drop corrections for being short (see eigh)
+        xy_norms = np.linalg.norm(XY_new, axis=1)
+        xy_norms[xy_norms == 0] = 1
+        XY_new /= xy_norms[:,None]
         X_new = XY_new[:,:A_size].T
         Y_new = XY_new[:,A_size:].T
         if x0sym is None:
@@ -711,7 +751,7 @@ def real_eig(aop, x0, precond, tol_residual=1e-5, nroots=1, x0sym=None, pick=Non
             if len(V) == 0:
                 V, W = VW_Gram_Schmidt_fill_holder(
                     V_holder[:,:m1], W_holder[:,:m1],
-                    R_x[:,r_index].copy(), R_y[:,r_index].copy(), lindep)
+                    R_x[:,r_index] / r_norms[r_index], R_y[:,r_index] / r_norms[r_index], lindep)
         else:
             xt_ir = xt_ir[r_index]
             xt_orth_ir = []

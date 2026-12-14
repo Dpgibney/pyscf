@@ -562,6 +562,31 @@ class KnownValues(unittest.TestCase):
         ref = [16.14837289, 28.01968627, 49.00854076]
         self.assertAlmostEqual(abs(e_td*nist.HARTREE2EV - ref).max(), 0, 4)
 
+    def test_tddft_degenerate_guess(self):
+        # Benzene (D6h), 8 states: the guess has 10 vectors, the lowest orbital
+        # gaps and their degenerate partners. Following only nstates Ritz
+        # vectors after the first cycle left the bright E1u pair, which starts
+        # above them, unexpanded, and the solver converged without it
+        # (pyscf/gpu4pyscf#1105; 2e-2 Eh off)
+        mol = gto.M(atom="""C 0.00000000 1.39250263 0.00000000
+C -1.20594266 0.69625132 0.00000000
+C -1.20594266 -0.69625132 0.00000000
+C 0.00000000 -1.39250263 0.00000000
+C 1.20594266 -0.69625132 0.00000000
+C 1.20594266 0.69625132 0.00000000
+H -2.14171592 1.23652026 0.00000000
+H -2.14171592 -1.23652026 0.00000000
+H 0.00000000 -2.47304053 0.00000000
+H 2.14171592 -1.23652026 0.00000000
+H 2.14171592 1.23652026 0.00000000
+H 0.00000000 2.47304053 0.00000000""", basis='631g', verbose=0)
+        mf = dft.RKS(mol, xc='b3lyp').run(conv_tol=1e-10)
+        e = mf.TDDFT().kernel(nstates=8)[0]
+        # The lowest roots of the full matrix (td.get_ab())
+        ref = [0.2077070131, 0.2389404407, 0.2774175087, 0.2774176494,
+               0.2935703782, 0.2972744375, 0.2972745507, 0.2979023740]
+        self.assertAlmostEqual(abs(e - ref).max(), 0, 6)
+
 if __name__ == "__main__":
     print("Full Tests for TD-RKS")
     unittest.main()

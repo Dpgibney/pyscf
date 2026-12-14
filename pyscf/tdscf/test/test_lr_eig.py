@@ -104,5 +104,74 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(energy[0], 0.9991663794740591, 12)
 
 
+class TightTolerance(unittest.TestCase):
+    '''The corrections are as long as their residuals. Tested for dependence
+    before they were normalized, they were dropped once |r| fell below about
+    sqrt(lindep) = 1e-6, and these solves stalled or stopped unconverged.'''
+    @classmethod
+    def setUpClass(cls):
+        # The A and B of a TDA/RPA problem of 300 excitations: a diagonal like
+        # orbital-energy differences and symmetric couplings
+        rng = numpy.random.default_rng(1)
+        n = 300
+        cls.d = d = numpy.sort(rng.uniform(.2, 2., n))
+        a = rng.standard_normal((n, n)) * .01
+        cls.a = a = (a + a.T) / 2 + numpy.diag(d)
+        b = rng.standard_normal((n, n)) * .005
+        b = (b + b.T) / 2
+        cls.rpa = numpy.block([[a, b], [-b, -a]])
+        cls.ref_tda = numpy.linalg.eigvalsh(a)[:5]
+        w = numpy.linalg.eigvals(cls.rpa).real
+        cls.ref_rpa = numpy.sort(w[w > 0])[:5]
+        cls.x0 = numpy.eye(n)[:5]
+        cls.log = logger.Logger(sys.stdout, logger.QUIET)
+
+    def precond(self, dx, e):
+        if dx.shape[-1] == self.d.size:
+            hdiag = self.d
+        else:
+            hdiag = numpy.r_[self.d, -self.d]
+        e = numpy.asarray(e)
+        diagd = hdiag - (e[:,None] if e.ndim else e)
+        diagd[abs(diagd) < 1e-8] = 1e-8
+        return dx / diagd
+
+    def test_eigh(self):
+        def aop(x):
+            return numpy.asarray(x).dot(self.a)
+        def pick(w, v, nroots, envs):
+            return w, v, numpy.arange(w.size)
+        for space_inc in (None, 20):
+            with mock.patch.object(_lr_eig, 'MAX_SPACE_INC', space_inc):
+                conv, e, x = _lr_eig.eigh(aop, self.x0, self.precond, tol_residual=1e-9,
+                                          nroots=5, pick=pick, max_cycle=50, verbose=self.log)
+            self.assertTrue(all(conv))
+            self.assertAlmostEqual(abs(e - self.ref_tda).max(), 0, 12)
+
+    def test_real_eig(self):
+        def aop(x):
+            return numpy.asarray(x).dot(self.rpa.T)
+        x0 = numpy.hstack([self.x0, self.x0 * 0])
+        for space_inc in (None, 20):
+            with mock.patch.object(_lr_eig, 'MAX_SPACE_INC', space_inc):
+                conv, e, x = _lr_eig.real_eig(aop, x0, self.precond, tol_residual=1e-9,
+                                              nroots=5, max_cycle=100, verbose=self.log)
+            self.assertTrue(all(conv))
+            self.assertAlmostEqual(abs(e - self.ref_rpa).max(), 0, 12)
+
+    def test_eig(self):
+        from pyscf.lib.linalg_helper import _eigs_cmplx2real
+        def aop(x):
+            return numpy.asarray(x).dot(self.rpa.T)
+        def pick(w, v, nroots, envs):
+            realidx = numpy.where((abs(w.imag) < 1e-3) & (w.real > 1e-3))[0]
+            return _eigs_cmplx2real(w, v, realidx, True)
+        x0 = numpy.hstack([self.x0, self.x0 * 0])
+        conv, e, x = _lr_eig.eig(aop, x0, self.precond, tol_residual=1e-9, nroots=5,
+                                 pick=pick, max_cycle=50, verbose=self.log)
+        self.assertTrue(all(conv))
+        self.assertAlmostEqual(abs(e.real - self.ref_rpa).max(), 0, 12)
+
+
 if __name__ == '__main__':
     unittest.main()

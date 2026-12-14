@@ -236,12 +236,17 @@ class DiamondPBE0(unittest.TestCase):
         self.assertAlmostEqual(abs(td.e[:2] - eref[:2]).max(), 0, 8)
 
     def test_tdhf(self):
-        # nstates=6 is required to derive the lowest state
-        ref = [4.6851639, 4.79043398, 4.79043398]
-        td = self.kernel('TDDFT', ref[1:3])
+        # nstates=5: the guess has 6 vectors (the 5 lowest gaps and a
+        # degenerate partner). Davidson block 20 (PySCF 2.14), and block =
+        # nstates following 5 Ritz vectors, returned 4.7904 eV first and missed
+        # the lowest state, 4.6853 eV, with converged = True (the test asserted
+        # the second and third roots then); following the guess's 6 vectors
+        # finds it
+        ref = [4.68534716, 4.79043397]
+        td = self.kernel('TDDFT', ref)
         a, b = td.get_ab()
         eref = diagonalize(a, b)
-        self.assertAlmostEqual(abs(td.e[:2] - eref[1:3]).max(), 0, 8)
+        self.assertAlmostEqual(abs(td.e[:2] - eref[:2]).max(), 0, 8)
 
 
 class WaterBigBoxPBE0(unittest.TestCase):
