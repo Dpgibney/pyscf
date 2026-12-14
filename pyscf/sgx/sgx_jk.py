@@ -1412,7 +1412,9 @@ def get_k_only(sgx, dm, hermi=1, direct_scf_tol=1e-13):
     dms = numpy.asarray(dm)
     dm_shape = dms.shape
     nao = dm_shape[-1]
-    dms = dms.reshape(-1,nao,nao)
+    # C order: the screening and the blocks below assume it, and the RKS
+    # TDA/TDDFT response passes stacks from lib.einsum that are not
+    dms = numpy.ascontiguousarray(dms.reshape(-1,nao,nao))
     nset = dms.shape[0]
     t1 = logger.timer_debug1(mol, "sgX initialization", *t0)
     vk = numpy.zeros_like(dms)
@@ -1539,7 +1541,9 @@ def get_jk_favorj(sgx, dm, hermi=1, with_j=True, with_k=True,
     dms = numpy.asarray(dm)
     dm_shape = dms.shape
     nao = dm_shape[-1]
-    dms = dms.reshape(-1,nao,nao)
+    # C order: the screening and the blocks below assume it, and the RKS
+    # TDA/TDDFT response passes stacks from lib.einsum that are not
+    dms = numpy.ascontiguousarray(dms.reshape(-1,nao,nao))
     nset = dms.shape[0]
 
     if sgx.debug:

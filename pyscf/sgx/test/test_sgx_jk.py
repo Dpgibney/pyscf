@@ -330,6 +330,33 @@ class ManyDensities(unittest.TestCase):
                 self.assertAlmostEqual(abs(vk - ref).max() / abs(ref).max(), 0, 13)
                 self.assertAlmostEqual(abs(vk - ref1).max() / abs(ref).max(), 0, 9)
 
+    def test_get_k_only_transposed_dms(self):
+        # Fewer dms than SGX_MANY_DM_MIN in a stack that is not C-contiguous,
+        # as the RKS TDA/TDDFT response gets them from lib.einsum: vk once
+        # copied their layout (zeros_like), and lib.dot refused to write it
+        mol = gto.M(atom=WATER_CLUSTER, basis='def2-svp', verbose=0)
+        numpy.random.seed(3)
+        nao = mol.nao
+        dms = (numpy.random.rand(nao, nao, 5) - .5).transpose(2, 0, 1)
+        self.assertFalse(dms.flags.c_contiguous)
+        mf = dft.RKS(mol, xc='b3lyp').RIJCOSX()
+        sgx_obj = mf.with_df
+        sgx_obj.build(level=1)
+        mf._nsteps_direct = 0
+        mf._in_scf = False
+        for optk in (True, False):  # get_k_only, get_jk_favorj
+            for hermi in (0, 1):
+                d = dms
+                if hermi:
+                    # the same symmetric matrices, through a transposed view
+                    d = numpy.ascontiguousarray(dms + dms.transpose(0, 2, 1))
+                    d = d.transpose(0, 2, 1)
+                self.assertFalse(d.flags.c_contiguous)
+                with lib.temporary_env(sgx_obj, optk=optk):
+                    vk = sgx_obj.get_jk(d, hermi, with_j=False)[1]
+                    ref = sgx_obj.get_jk(numpy.ascontiguousarray(d), hermi, with_j=False)[1]
+                self.assertAlmostEqual(abs(vk - ref).max(), 0, 13)
+
     def test_get_k_mo(self):
         # K from the factors of the dms, in the MO basis, against K of the dms
         mol = gto.M(atom=WATER_CLUSTER, basis='def2-svp', verbose=0)
