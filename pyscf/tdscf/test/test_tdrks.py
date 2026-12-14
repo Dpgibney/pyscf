@@ -562,6 +562,19 @@ class KnownValues(unittest.TestCase):
         ref = [16.14837289, 28.01968627, 49.00854076]
         self.assertAlmostEqual(abs(e_td*nist.HARTREE2EV - ref).max(), 0, 4)
 
+    def test_two_level(self):
+        # The guess from the excitations of the cheap model (RI-J, seminumerical
+        # K, coarser grids, the same orbitals) changes the path of the Davidson
+        # iterations, not where they converge
+        mf = dft.RKS(mol).set(xc='b3lyp', conv_tol=1e-12).run()
+        for method in ('TDA', 'TDDFT'):
+            e_ref = getattr(mf, method)().set(nstates=4, conv_tol=1e-7).kernel()[0]
+            td = getattr(mf, method)().set(nstates=4, conv_tol=1e-7, two_level=True)
+            x0 = td._two_level_guess(tda=(method == 'TDA'))
+            self.assertEqual(x0.shape[0], 4)
+            e = td.kernel()[0]
+            self.assertAlmostEqual(abs(e - e_ref).max(), 0, 8)
+
     def test_tddft_degenerate_guess(self):
         # Benzene (D6h), 8 states: the guess has 10 vectors, the lowest orbital
         # gaps and their degenerate partners. Following only nstates Ritz

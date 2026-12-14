@@ -339,6 +339,19 @@ class KnownValues(unittest.TestCase):
                 e_ref = td.kernel(nstates=3)[0]
                 self.assertAlmostEqual(abs(e - e_ref).max(), 0, 9)
 
+    def test_two_level(self):
+        # The cheap model of a solvated SCF (two_level.cheap_scf) keeps the
+        # solvent; the TD's own solvent (non-equilibrium) responds in both
+        for mf in (self.mf_b3lyp_nodf, self.mf_b3lyp_nodf_u):
+            td = mf.TDA(equilibrium_solvation=False)
+            td.conv_tol = 1e-7
+            e_ref = td.kernel(nstates=3)[0]
+            td = mf.TDA(equilibrium_solvation=False)
+            td.conv_tol = 1e-7
+            td.two_level = True
+            e = td.kernel(nstates=3)[0]
+            self.assertAlmostEqual(abs(e - e_ref).max(), 0, 8)
+
 
 if __name__ == "__main__":
     print("Full Tests for PCM TDDFT")

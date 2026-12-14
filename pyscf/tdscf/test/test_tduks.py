@@ -520,6 +520,19 @@ class KnownValues(unittest.TestCase):
                         v = td.gen_vind()[0](x)
                     self.assertAlmostEqual(abs(v - ref).max() / abs(ref).max(), 0, 13)
 
+    def test_two_level(self):
+        # The guess from the excitations of the cheap model (RI-J, seminumerical
+        # K, coarser grids, the same orbitals) changes the path of the Davidson
+        # iterations, not where they converge
+        mf = dft.UKS(mol).set(xc='b3lyp', conv_tol=1e-12).run()
+        for method in ('TDA', 'TDDFT'):
+            e_ref = getattr(mf, method)().set(nstates=4, conv_tol=1e-7).kernel()[0]
+            td = getattr(mf, method)().set(nstates=4, conv_tol=1e-7, two_level=True)
+            x0 = td._two_level_guess(tda=(method == 'TDA'))
+            self.assertEqual(x0.shape[0], 4)
+            e = td.kernel()[0]
+            self.assertAlmostEqual(abs(e - e_ref).max(), 0, 8)
+
 if __name__ == "__main__":
     print("Full Tests for TD-UKS")
     unittest.main()

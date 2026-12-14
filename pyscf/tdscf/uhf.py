@@ -770,6 +770,9 @@ class TDA(TDBase):
         log = logger.Logger(self.stdout, self.verbose)
         mol = self.mol
 
+        if x0 is None and self.two_level:
+            x0 = self._two_level_guess(tda=True)
+
         vind, hdiag = self.gen_vind(self._scf)
         precond = self.get_precond(hdiag)
 
@@ -977,6 +980,9 @@ class TDHF(TDBase):
                            self._scf.mo_coeff[0].dtype == numpy.double)
 
         real_eig_solver = real_system
+
+        if x0 is None and self.two_level:
+            x0 = self._two_level_guess(tda=False)
 
         vind, hdiag = self.gen_vind(self._scf)
         precond = self.get_precond(hdiag)
