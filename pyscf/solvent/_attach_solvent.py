@@ -851,17 +851,36 @@ class TDSCFWithSolvent(_Solvation):
         is_uhf = isinstance(self._scf, scf.uhf.UHF)
         singlet = kwargs.get('singlet', True)
         singlet = singlet or singlet is None
-        def vind_with_solvent(dm1):
-            v = vind(dm1)
+        def solvent_response(dm1):
             if is_uhf:
-                v += with_solvent._B_dot_x(dm1[0]+dm1[1])
+                return with_solvent._B_dot_x(dm1[0]+dm1[1])
             elif singlet:
-                v += with_solvent._B_dot_x(dm1)
+                return with_solvent._B_dot_x(dm1)
             else:
                 # The triplet excitation does not change the total electron
                 # density, thus does not lead to solvent response.
-                pass
+                return None
+        def vind_with_solvent(dm1):
+            v = vind(dm1)
+            v_solvent = solvent_response(dm1)
+            if v_solvent is not None:
+                v += v_solvent
             return v
+
+        # The gas-phase response with its XC part from the factors of the
+        # density matrices (vind.vind_lowrank, see scf._response_functions),
+        # with the solvent's response added to its AO part: without it the
+        # TDDFT of a solvated model would take the XC response of the AO
+        # matrices.
+        vind_lowrank = getattr(vind, 'vind_lowrank', None)
+        if vind_lowrank is not None:
+            def vind_lowrank_with_solvent(dm1, *args):
+                v1, w = vind_lowrank(dm1, *args)
+                v_solvent = solvent_response(dm1)
+                if v_solvent is not None:
+                    v1 += v_solvent
+                return v1, w
+            vind_with_solvent.vind_lowrank = vind_lowrank_with_solvent
         return vind_with_solvent
 
     def get_ab(self, mf=None):

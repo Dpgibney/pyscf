@@ -298,6 +298,47 @@ class KnownValues(unittest.TestCase):
             td = mf.TDA(equilibrium_solvation=True)
         self.assertAlmostEqual(td.with_solvent.eps, 78, 12)
 
+    def test_lowrank_xc_response(self):
+        # The solvated response keeps the XC response from the factors of the
+        # density matrices (vind_lowrank) with the solvent's response added;
+        # the excitation energies are those of the XC response of the AO
+        # matrices
+        from pyscf.dft import numint
+        def ao_matrices_only(td):
+            gen_response = td.gen_response
+            def gen_response_ao(*args, **kwargs):
+                vind = gen_response(*args, **kwargs)
+                return lambda dm1: vind(dm1)
+            td.gen_response = gen_response_ao
+            return td
+        calls = []
+        def counted(name):
+            orig = getattr(numint._FusedXC, name)
+            def f(*args, **kwargs):
+                calls.append(name)
+                return orig(*args, **kwargs)
+            return f
+        cases = [(self.mf_b3lyp_nodf, 'TDA', True), (self.mf_b3lyp_nodf, 'TDA', False),
+                 (self.mf_b3lyp_nodf, 'TDDFT', True), (self.mf_b3lyp_nodf_u, 'TDA', True),
+                 (self.mf_b3lyp_nodf_u, 'TDDFT', True)]
+        with lib.temporary_env(numint._FusedXC, rks_fxc_mo=counted('rks_fxc_mo'),
+                               uks_fxc_mo=counted('uks_fxc_mo')):
+            for mf, method, singlet in cases:
+                td = getattr(mf, method)(equilibrium_solvation=False)
+                td.singlet = singlet
+                if mf is self.mf_b3lyp_nodf_u:
+                    vresp = td.gen_response(hermi=0)
+                else:
+                    vresp = td.gen_response(singlet=singlet, hermi=0)
+                self.assertTrue(hasattr(vresp, 'vind_lowrank'))
+                del calls[:]
+                e = td.kernel(nstates=3)[0]
+                self.assertTrue(len(calls) > 0)
+                td = ao_matrices_only(getattr(mf, method)(equilibrium_solvation=False))
+                td.singlet = singlet
+                e_ref = td.kernel(nstates=3)[0]
+                self.assertAlmostEqual(abs(e - e_ref).max(), 0, 9)
+
 
 if __name__ == "__main__":
     print("Full Tests for PCM TDDFT")
