@@ -24,6 +24,7 @@ Unrestricted coupled perturbed Hartree-Fock solver
 import numpy
 from pyscf import lib
 from pyscf.lib import logger
+from pyscf.scf import cphf
 
 
 def solve(fvind, mo_energy, mo_occ, h1, s1=None,
@@ -96,9 +97,11 @@ def solve_nos1(fvind, mo_energy, mo_occ, h1,
         v *= e_ai
         return v.reshape(-1, nov)
     lindep = max(tol**2, numpy.finfo(mo1base.real.dtype).eps)
-    mo1 = lib.krylov(vind_vo, mo1base.reshape(-1, nov),
+    aop = cphf._KrylovLines(vind_vo, log, t0, tol)
+    mo1 = lib.krylov(aop, mo1base.reshape(-1, nov),
                      tol=tol, max_cycle=max_cycle, lindep=lindep,
                      hermi=hermi, verbose=log)
+    aop.done()
     log.timer('krylov solver in CPHF', *t0)
 
     mo1 = mo1.reshape(mo1base.shape)
@@ -166,9 +169,11 @@ def solve_withs1(fvind, mo_energy, mo_occ, h1, s1,
         v1b[:,occidxb] = 0
         return v.reshape(nd, nov)
     lindep = max(tol**2, numpy.finfo(mo1base.real.dtype).eps)
-    mo1 = lib.krylov(vind_vo, mo1base.reshape(-1, nov),
+    aop = cphf._KrylovLines(vind_vo, log, t0, tol)
+    mo1 = lib.krylov(aop, mo1base.reshape(-1, nov),
                      tol=tol, max_cycle=max_cycle, lindep=lindep,
                      hermi=hermi, verbose=log)
+    aop.done()
     mo1 = mo1.reshape(mo1base.shape)
     mo1_a = mo1[:,:nmoa*nocca].reshape(nset,nmoa,nocca)
     mo1_b = mo1[:,nmoa*nocca:].reshape(nset,nmob,noccb)

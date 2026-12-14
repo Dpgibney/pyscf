@@ -92,7 +92,7 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None,
         return reduce(numpy.dot, (orbv.T, v1ao, orbo)).ravel()
     z1 = cphf.solve(fvind, mo_energy, mo_occ, wvo,
                     max_cycle=td_grad.cphf_max_cycle,
-                    tol=td_grad.cphf_conv_tol)[0]
+                    tol=td_grad.cphf_conv_tol, verbose=log)[0]
     z1 = z1.reshape(nvir,nocc)
     time1 = log.timer('Z-vector using CPHF solver', *time0)
 
@@ -239,7 +239,11 @@ class TDSCF_GradScanner(lib.GradScanner):
 
 class Gradients(rhf_grad.GradientsBase):
 
-    cphf_max_cycle = getattr(__config__, 'grad_tdrhf_Gradients_cphf_max_cycle', 20)
+    # The cycles of the Krylov solver of the Z-vector equations, as GPU4PySCF's
+    # TD gradients and the CPHF of the Hessians (HessianBase.max_cycle) allow:
+    # with 20 the gradient of caffeine's first singlet (wB97M-V/def2-SVP, TDA)
+    # stopped with 'Krylov solver failed to converge'; it takes 21.
+    cphf_max_cycle = getattr(__config__, 'grad_tdrhf_Gradients_cphf_max_cycle', 50)
     cphf_conv_tol = getattr(__config__, 'grad_tdrhf_Gradients_cphf_conv_tol', 1e-8)
 
     _keys = {

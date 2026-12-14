@@ -136,7 +136,7 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None,
         return reduce(numpy.dot, (orbv.T, v1ao, orbo)).ravel()
     z1 = cphf.solve(fvind, mo_energy, mo_occ, wvo,
                     max_cycle=td_grad.cphf_max_cycle,
-                    tol=td_grad.cphf_conv_tol)[0]
+                    tol=td_grad.cphf_conv_tol, verbose=log)[0]
     z1 = z1.reshape(nvir,nocc)
     time1 = log.timer('Z-vector using CPHF solver', *time0)
 

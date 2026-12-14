@@ -278,6 +278,29 @@ class KnownValues(unittest.TestCase):
         dg = _check_grid_response(self, 'wb97m-v', charge=1, nlcgrids=(14, 50))
         self.assertTrue(abs(dg[0,2]) > 1e-4)
 
+    def test_progress_lines(self):
+        # The lines of the Krylov solver of the Z-vector equations (UCPHF,
+        # scf.cphf._KrylovLines), as test_tdrks_grad
+        import io
+        g = {}
+        text = {}
+        for after in (lib.logger.PROGRESS_AFTER, 0.):
+            mol1 = gto.M(atom='O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587', basis='6-31g',
+                         charge=1, spin=1, verbose=0)
+            mol1.stdout = io.StringIO()
+            mol1.verbose = 4
+            mf = dft.UKS(mol1, xc='b3lyp').run(conv_tol=1e-12)
+            td = mf.TDA().set(nstates=1).run()
+            mol1.stdout.seek(0)
+            mol1.stdout.truncate(0)
+            with lib.temporary_env(lib.logger, PROGRESS_AFTER=after):
+                g[after] = td.nuc_grad_method().kernel()
+            text[after] = mol1.stdout.getvalue()
+        self.assertNotIn('CPHF cycle', text[lib.logger.PROGRESS_AFTER])
+        self.assertIn('    CPHF cycle 1 after ', text[0.])
+        self.assertIn('    CPHF done after ', text[0.])
+        self.assertAlmostEqual(abs(g[0.] - g[lib.logger.PROGRESS_AFTER]).max(), 0, 12)
+
     def test_tda_vv10(self):
         mol = gto.M(atom='O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587', basis='631g',
                     charge=1, spin=1, verbose=0)

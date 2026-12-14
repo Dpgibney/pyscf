@@ -172,7 +172,7 @@ def grad_elec(td_grad, x_y, atmlst=None, max_memory=2000, verbose=logger.INFO):
         return numpy.hstack((v1a.ravel(), v1b.ravel()))
     z1a, z1b = ucphf.solve(fvind, mo_energy, mo_occ, (wvoa,wvob),
                            max_cycle=td_grad.cphf_max_cycle,
-                           tol=td_grad.cphf_conv_tol)[0]
+                           tol=td_grad.cphf_conv_tol, verbose=log)[0]
     time1 = log.timer('Z-vector using UCPHF solver', *time0)
 
     z1ao = numpy.empty((2,nao,nao))
