@@ -956,14 +956,15 @@ void VXC_vv10nlc_hessian_eval_omega_derivative(double* __restrict__ domega_drho,
     }
 }
 
-/* The pair sums of the VV10 Hessian (eval_f_t, eval_EUW_with_weight1) evaluate each pair of grid points once,
- * in blocks of VV10_BI x VV10_BJ points, and apply a block to all the trial densities (or weight derivatives)
- * of the call in dgemm. Each thread owns VV10_BI rows of the output. */
+/* The pair sums of eval_EUW_with_weight1 evaluate each ordered pair of grid points once, in blocks of
+ * VV10_BI x VV10_BJ points, and apply a block to all the weight derivatives of the call in dgemm. Each thread owns
+ * VV10_BI rows of the output. */
 #define VV10_BI 128
 #define VV10_BJ 256
 
-/* The progress of the pair kernel in flight (eval_f_t, eval_EUW_with_weight1, grid_response_sorted), for a
- * caller's other thread: the points i done and all of them (0, 0 before the first call). */
+/* The progress of the pair kernel in flight (eval_f_t, eval_f_t_one, eval_pair_motion, eval_EUW_with_weight1,
+ * grid_response_sorted), for a caller's other thread: the work done and all of it, in points i or in the blocks
+ * and pairs of blocks of VV10_ROUND_ROBIN (0, 0 before the first call). */
 static volatile int _vv10_hess_done = 0;
 static volatile int _vv10_hess_total = 0;
 
@@ -971,157 +972,6 @@ void VXC_vv10nlc_hessian_progress(int *done_total)
 {
     done_total[0] = _vv10_hess_done;
     done_total[1] = _vv10_hess_total;
-}
-
-/* f_rho_t[t,i] = sum_j w_j (f_rho_rho_ij rho_t[t,j] + f_rho_gamma_ij gamma_t[t,j]) + the local terms at i, and
- * f_gamma_t[t,i] alike (Liang, Feng, Liu, Head-Gordon, JCP 158, 204109 (2023)), for the ntrial trial densities
- * rho_t, gamma_t [ntrial,ngrids]. The four pair kernels of a block, weighted by w_j, go to K[4][bj][bi]. */
-void VXC_vv10nlc_hessian_eval_f_t(double* __restrict__ f_rho_t, double* __restrict__ f_gamma_t,
-                                  const double* __restrict__ grid_coord, const double* __restrict__ grid_weight,
-                                  const double* __restrict__ rho, const double* __restrict__ omega, const double* __restrict__ kappa,
-                                  const double* __restrict__ U, const double* __restrict__ W, const double* __restrict__ A, const double* __restrict__ B, const double* __restrict__ C,
-                                  const double* __restrict__ domega_drho, const double* __restrict__ domega_dgamma, const double* __restrict__ dkappa_drho,
-                                  const double* __restrict__ d2omega_drho2, const double* __restrict__ d2omega_dgamma2, const double* __restrict__ d2omega_drho_dgamma, const double* __restrict__ d2kappa_drho2,
-                                  const double* __restrict__ rho_t, const double* __restrict__ gamma_t,
-                                  const int ngrids, const int ntrial)
-{
-    if (ngrids <= 0 || ntrial <= 0) {
-        return;
-    }
-    const char TRANS_N = 'N';
-    const double D1 = 1;
-    const int ld = ngrids;
-    const int nt = ntrial;
-    const size_t nblk = VV10_BI * VV10_BJ;
-    _vv10_hess_done = 0;
-    _vv10_hess_total = ngrids;
-
-#pragma omp parallel
-{
-    double *K = malloc(sizeof(double) * (4 * nblk + 9 * VV10_BI));
-    double *Krr = K;
-    double *Krg = Krr + nblk;
-    double *Kgr = Krg + nblk;
-    double *Kgg = Kgr + nblk;
-    double *xi = Kgg + nblk;
-    double *yi = xi + VV10_BI;
-    double *zi = yi + VV10_BI;
-    double *omega_i = zi + VV10_BI;
-    double *kappa_i = omega_i + VV10_BI;
-    double *rho_i = kappa_i + VV10_BI;
-    double *domega_drho_i = rho_i + VV10_BI;
-    double *dkappa_drho_i = domega_drho_i + VV10_BI;
-    double *rho_domega_dgamma_i = dkappa_drho_i + VV10_BI;
-
-#pragma omp for schedule(dynamic, 1)
-    for (int i0 = 0; i0 < ngrids; i0 += VV10_BI) {
-        const int bi = MIN(VV10_BI, ngrids - i0);
-        for (int ii = 0; ii < bi; ii++) {
-            const int i = i0 + ii;
-            xi[ii] = grid_coord[i * 3 + 0];
-            yi[ii] = grid_coord[i * 3 + 1];
-            zi[ii] = grid_coord[i * 3 + 2];
-            omega_i[ii] = omega[i];
-            kappa_i[ii] = kappa[i];
-            rho_i[ii] = rho[i];
-            domega_drho_i[ii] = domega_drho[i];
-            dkappa_drho_i[ii] = dkappa_drho[i];
-            rho_domega_dgamma_i[ii] = rho[i] * domega_dgamma[i];
-        }
-        for (int t = 0; t < nt; t++) {
-            for (int ii = 0; ii < bi; ii++) {
-                f_rho_t  [(size_t)t * ld + i0 + ii] = 0;
-                f_gamma_t[(size_t)t * ld + i0 + ii] = 0;
-            }
-        }
-
-        for (int j0 = 0; j0 < ngrids; j0 += VV10_BJ) {
-            const int bj = MIN(VV10_BJ, ngrids - j0);
-            for (int jj = 0; jj < bj; jj++) {
-                const int j = j0 + jj;
-                const double xj = grid_coord[j * 3 + 0];
-                const double yj = grid_coord[j * 3 + 1];
-                const double zj = grid_coord[j * 3 + 2];
-                const double omega_j = omega[j];
-                const double kappa_j = kappa[j];
-                const double rho_j = rho[j];
-                const double domega_drho_j = domega_drho[j];
-                const double dkappa_drho_j = dkappa_drho[j];
-                const double rho_domega_dgamma_j = rho_j * domega_dgamma[j];
-                const double weight_j = grid_weight[j];
-                double *krr = Krr + jj * bi;
-                double *krg = Krg + jj * bi;
-                double *kgr = Kgr + jj * bi;
-                double *kgg = Kgg + jj * bi;
-#pragma omp simd
-                for (int ii = 0; ii < bi; ii++) {
-                    const double dx = xi[ii] - xj;
-                    const double dy = yi[ii] - yj;
-                    const double dz = zi[ii] - zj;
-                    const double r_ij2 = dx * dx + dy * dy + dz * dz;
-                    const double g_ij = omega_i[ii] * r_ij2 + kappa_i[ii];
-                    const double g_ji = omega_j * r_ij2 + kappa_j;
-                    const double g_ij_1 = 1 / g_ij;
-                    const double g_ji_1 = 1 / g_ji;
-                    const double g_sum_1 = 1 / (g_ij + g_ji);
-                    const double Phi_ij = -1.5 * g_ij_1 * g_ji_1 * g_sum_1;
-
-                    const double rho_dgdrho_i = rho_i[ii] * (r_ij2 * domega_drho_i[ii] + dkappa_drho_i[ii]);
-                    const double rho_dgdrho_j = rho_j * (r_ij2 * domega_drho_j + dkappa_drho_j);
-                    const double d2Phi_dgij_dgji_over_Phi = 2 * (g_sum_1 * g_sum_1 + g_ij_1 * g_ji_1);
-                    const double wPhi = weight_j * Phi_ij;
-
-                    krr[ii] = wPhi * (rho_dgdrho_i * rho_dgdrho_j * d2Phi_dgij_dgji_over_Phi
-                                      - rho_dgdrho_i * (g_sum_1 + g_ij_1)
-                                      - rho_dgdrho_j * (g_sum_1 + g_ji_1) + 1);
-                    kgr[ii] = wPhi * rho_domega_dgamma_i[ii] * r_ij2 * (rho_dgdrho_j * d2Phi_dgij_dgji_over_Phi - (g_sum_1 + g_ij_1));
-                    krg[ii] = wPhi * rho_domega_dgamma_j * r_ij2 * (rho_dgdrho_i * d2Phi_dgij_dgji_over_Phi - (g_sum_1 + g_ji_1));
-                    kgg[ii] = wPhi * rho_domega_dgamma_i[ii] * rho_domega_dgamma_j * r_ij2 * r_ij2 * d2Phi_dgij_dgji_over_Phi;
-                }
-            }
-            // f_rho_t^T[i,t] += K[i,j] rho_t^T[j,t]: the trial arrays as column-major [ngrids,ntrial]
-            dgemm_(&TRANS_N, &TRANS_N, &bi, &nt, &bj, &D1, Krr, &bi, rho_t   + j0, &ld, &D1, f_rho_t   + i0, &ld);
-            dgemm_(&TRANS_N, &TRANS_N, &bi, &nt, &bj, &D1, Krg, &bi, gamma_t + j0, &ld, &D1, f_rho_t   + i0, &ld);
-            dgemm_(&TRANS_N, &TRANS_N, &bi, &nt, &bj, &D1, Kgr, &bi, rho_t   + j0, &ld, &D1, f_gamma_t + i0, &ld);
-            dgemm_(&TRANS_N, &TRANS_N, &bi, &nt, &bj, &D1, Kgg, &bi, gamma_t + j0, &ld, &D1, f_gamma_t + i0, &ld);
-        }
-
-        for (int ii = 0; ii < bi; ii++) {
-            const int i = i0 + ii;
-            const double rho_i_ = rho[i];
-            const double U_i = U[i];
-            const double W_i = W[i];
-            const double A_i = A[i];
-            const double B_i = B[i];
-            const double C_i = C[i];
-            const double domega_drho_i_ = domega_drho[i];
-            const double domega_dgamma_i = domega_dgamma[i];
-            const double dkappa_drho_i_ = dkappa_drho[i];
-            const double d2omega_drho2_i = d2omega_drho2[i];
-            const double d2omega_dgamma2_i = d2omega_dgamma2[i];
-            const double d2omega_drho_dgamma_i = d2omega_drho_dgamma[i];
-            const double d2kappa_drho2_i = d2kappa_drho2[i];
-
-            const double f_rho_rho_ii = 2 * domega_drho_i_ * W_i + 2 * dkappa_drho_i_ * U_i
-                                        + rho_i_ * (d2omega_drho2_i * W_i + d2kappa_drho2_i * U_i + dkappa_drho_i_ * dkappa_drho_i_ * A_i
-                                                + domega_drho_i_ * domega_drho_i_ * C_i + 2 * domega_drho_i_ * dkappa_drho_i_ * B_i);
-            const double f_gamma_rho_ii = domega_dgamma_i * W_i + rho_i_ * (d2omega_drho_dgamma_i * W_i
-                                                                        + domega_dgamma_i * (dkappa_drho_i_ * B_i + domega_drho_i_ * C_i));
-            const double f_rho_gamma_ii = f_gamma_rho_ii;
-            const double f_gamma_gamma_ii = rho_i_ * (d2omega_dgamma2_i * W_i + domega_dgamma_i * domega_dgamma_i * C_i);
-
-            for (int t = 0; t < nt; t++) {
-                const double rho_t_i   =   rho_t[(size_t)t * ld + i];
-                const double gamma_t_i = gamma_t[(size_t)t * ld + i];
-                f_rho_t  [(size_t)t * ld + i] += (  f_rho_rho_ii * rho_t_i +   f_rho_gamma_ii * gamma_t_i);
-                f_gamma_t[(size_t)t * ld + i] += (f_gamma_rho_ii * rho_t_i + f_gamma_gamma_ii * gamma_t_i);
-            }
-        }
-#pragma omp atomic
-        _vv10_hess_done += bi;
-    }
-    free(K);
-}
 }
 
 /* VXC_vv10nlc_hessian_eval_f_t for one trial density (the calls of the TDDFT gradients' VV10 terms), each pair once.
@@ -1407,6 +1257,237 @@ void VXC_vv10nlc_hessian_eval_f_t_one(double *f_rho_t, double *f_gamma_t, double
         }
         free(x0);
         free(p.x);
+}
+
+/* f_rho_t[t,i] = sum_j w_j (f_rho_rho_ij rho_t[t,j] + f_rho_gamma_ij gamma_t[t,j]) + the local terms at i, and
+ * f_gamma_t[t,i] alike (Liang, Feng, Liu, Head-Gordon, JCP 158, 204109 (2023)), for the ntrial trial densities
+ * rho_t, gamma_t [ntrial,ngrids], each pair once. The pair kernels are -1.5 times (the factor of Phi)
+ *     M_rr,ij = s_i (s_j e - h2) - s_j h1 + d,    M_rg,ij = t_j (s_i e - h1),
+ *     M_gr,ij = t_i (s_j e - h2),                 M_gg,ij = t_i t_j e
+ * (f_rho_rho_ij = -1.5 M_rr,ij, f_rho_gamma_ij = -1.5 M_rg,ij, f_gamma_rho_ij = -1.5 M_gr,ij, ...), with
+ * g_ij = omega_i r_ij^2 + kappa_i, g_t = g_ij + g_ji, s = rho (r_ij^2 domega_drho + dkappa_drho),
+ * t = rho domega_dgamma r_ij^2, d = 1/(g_ij g_ji g_t), h1 = d^2 (g_ij g_ji + g_ij g_t) = d (1/g_ji + 1/g_t),
+ * h2 = d^2 (g_ij g_ji + g_ji g_t) = d (1/g_ij + 1/g_t) and e = 2 d^3 g_ij g_ji (g_ij g_ji + g_t^2)
+ * = d (2/g_t^2 + 2/(g_ij g_ji)): one division per pair. They are symmetric, M_rr,ji = M_rr,ij and
+ * M_rg,ji = M_gr,ij, so a pair of blocks A, B gives one matrix of the points of A by those of B,
+ * M [2 VV10_BLK, 2 VV10_BLK] (rows: f_rho, then f_gamma, at i in A; columns: w rho_t, then w gamma_t, at j in B),
+ * and the trial densities of both blocks go through it in dgemm, those of B to the sums of A and through its
+ * transpose those of A to the sums of B: 8 multiply-adds per pair and trial density. The blocks and the
+ * round-robin rounds of VXC_vv10nlc_sym (the sums in the same order for any number of threads); one trial density
+ * goes to VXC_vv10nlc_hessian_eval_f_t_one. */
+#define VV10_LDM        (2 * VV10_BLK)
+
+static void vv10_f_t_matrix(VV10TrialPoints *p, double *restrict M, int A, int B)
+{
+        const int ia = A * VV10_BLK;
+        const int jb = B * VV10_BLK;
+        double *restrict xa = p->x + ia;
+        double *restrict ya = p->y + ia;
+        double *restrict za = p->z + ia;
+        double *restrict oma = p->om + ia;
+        double *restrict kaa = p->ka + ia;
+        double *restrict pa = p->a + ia;  // rho domega_drho
+        double *restrict qa = p->b + ia;  // rho dkappa_drho
+        double *restrict ua = p->c + ia;  // rho domega_dgamma
+        for (int jj = 0; jj < VV10_BLK; jj++) {
+                const int j = jb + jj;
+                const double xj = p->x[j];
+                const double yj = p->y[j];
+                const double zj = p->z[j];
+                const double omj = p->om[j];
+                const double kaj = p->ka[j];
+                const double pj = p->a[j];
+                const double qj = p->b[j];
+                const double uj = p->c[j];
+                double *restrict mrr = M + (size_t)jj * VV10_LDM;
+                double *restrict mgr = mrr + VV10_BLK;
+                double *restrict mrg = M + (size_t)(VV10_BLK + jj) * VV10_LDM;
+                double *restrict mgg = mrg + VV10_BLK;
+#pragma GCC ivdep
+                for (int ii = 0; ii < VV10_BLK; ii++) {
+                        double dx = xa[ii] - xj;
+                        double dy = ya[ii] - yj;
+                        double dz = za[ii] - zj;
+                        double r2 = dx*dx + dy*dy + dz*dz;
+                        double gi = r2 * oma[ii] + kaa[ii];
+                        double gj = r2 * omj + kaj;
+                        double gt = gi + gj;
+                        double g2 = gi * gj;
+                        double d = 1. / (g2 * gt);
+                        double dd = d * d;
+                        double h1 = dd * (g2 + gi * gt);
+                        double h2 = dd * (g2 + gj * gt);
+                        double e = 2 * dd * d * g2 * (g2 + gt * gt);
+                        double si = r2 * pa[ii] + qa[ii];
+                        double sj = r2 * pj + qj;
+                        double ti = r2 * ua[ii];
+                        double tj = r2 * uj;
+                        double u2 = sj * e - h2;
+                        double u1 = si * e - h1;
+                        mrr[ii] = si * u2 - sj * h1 + d;
+                        mgr[ii] = ti * u2;
+                        mrg[ii] = tj * u1;
+                        mgg[ii] = ti * tj * e;
+                }
+        }
+}
+
+/* the weighted trial densities of block A in the columns of Wt [nt, VV10_LDM]: w rho_t, then w gamma_t, of its
+ * points (0 beyond ngrids) */
+static void vv10_f_t_weighted(double *restrict Wt, const double *rho_t, const double *gamma_t,
+                              const double *weight, int A, int ngrids, int nt)
+{
+        const int i0 = A * VV10_BLK;
+        const int n = MIN(VV10_BLK, ngrids - i0);
+        for (int t = 0; t < nt; t++) {
+                const double *rt = rho_t + (size_t)t * ngrids + i0;
+                const double *gt = gamma_t + (size_t)t * ngrids + i0;
+                double *restrict w0 = Wt + (size_t)t * VV10_LDM;
+                double *restrict w1 = w0 + VV10_BLK;
+                int ii;
+                for (ii = 0; ii < n; ii++) {
+                        w0[ii] = weight[i0 + ii] * rt[ii];
+                        w1[ii] = weight[i0 + ii] * gt[ii];
+                }
+                for (; ii < VV10_BLK; ii++) {
+                        w0[ii] = 0;
+                        w1[ii] = 0;
+                }
+        }
+}
+
+/* the pairs of blocks A and B (A != B), each once: the sums of A over the trial densities of B through M, those
+ * of B over the trial densities of A through its transpose; buf: M, then the weighted trial densities of A and B */
+static void vv10_f_t_many_tile(VV10TrialPoints *p, double *buf, double *f_rho_t, double *f_gamma_t,
+                               const double *rho_t, const double *gamma_t, const double *weight,
+                               int ngrids, int nt, int A, int B)
+{
+        const char TRANS_N = 'N';
+        const char TRANS_T = 'T';
+        const double D1 = 1;
+        const int ldm = VV10_LDM;
+        const int ma = MIN(VV10_BLK, ngrids - A * VV10_BLK);
+        const int mb = MIN(VV10_BLK, ngrids - B * VV10_BLK);
+        double *M = buf;
+        double *WA = M + (size_t)VV10_LDM * VV10_LDM;
+        double *WB = WA + (size_t)VV10_LDM * nt;
+        vv10_f_t_matrix(p, M, A, B);
+        vv10_f_t_weighted(WA, rho_t, gamma_t, weight, A, ngrids, nt);
+        vv10_f_t_weighted(WB, rho_t, gamma_t, weight, B, ngrids, nt);
+        dgemm_(&TRANS_N, &TRANS_N, &ma, &nt, &ldm, &D1, M, &ldm, WB, &ldm,
+               &D1, f_rho_t + A * VV10_BLK, &ngrids);
+        dgemm_(&TRANS_N, &TRANS_N, &ma, &nt, &ldm, &D1, M + VV10_BLK, &ldm, WB, &ldm,
+               &D1, f_gamma_t + A * VV10_BLK, &ngrids);
+        dgemm_(&TRANS_T, &TRANS_N, &mb, &nt, &ldm, &D1, M, &ldm, WA, &ldm,
+               &D1, f_rho_t + B * VV10_BLK, &ngrids);
+        dgemm_(&TRANS_T, &TRANS_N, &mb, &nt, &ldm, &D1, M + (size_t)VV10_BLK * VV10_LDM, &ldm, WA, &ldm,
+               &D1, f_gamma_t + B * VV10_BLK, &ngrids);
+}
+
+/* the pairs within block A, as ordered pairs (the point itself included) */
+static void vv10_f_t_many_diag(VV10TrialPoints *p, double *buf, double *f_rho_t, double *f_gamma_t,
+                               const double *rho_t, const double *gamma_t, const double *weight,
+                               int ngrids, int nt, int A)
+{
+        const char TRANS_N = 'N';
+        const double D1 = 1;
+        const int ldm = VV10_LDM;
+        const int ma = MIN(VV10_BLK, ngrids - A * VV10_BLK);
+        double *M = buf;
+        double *WA = M + (size_t)VV10_LDM * VV10_LDM;
+        vv10_f_t_matrix(p, M, A, A);
+        vv10_f_t_weighted(WA, rho_t, gamma_t, weight, A, ngrids, nt);
+        dgemm_(&TRANS_N, &TRANS_N, &ma, &nt, &ldm, &D1, M, &ldm, WA, &ldm,
+               &D1, f_rho_t + A * VV10_BLK, &ngrids);
+        dgemm_(&TRANS_N, &TRANS_N, &ma, &nt, &ldm, &D1, M + VV10_BLK, &ldm, WA, &ldm,
+               &D1, f_gamma_t + A * VV10_BLK, &ngrids);
+}
+
+void VXC_vv10nlc_hessian_eval_f_t(double *f_rho_t, double *f_gamma_t,
+                                  const double *grid_coord, const double *grid_weight,
+                                  const double *rho, const double *omega, const double *kappa,
+                                  const double *U, const double *W, const double *A_, const double *B_,
+                                  const double *C_, const double *domega_drho, const double *domega_dgamma,
+                                  const double *dkappa_drho, const double *d2omega_drho2,
+                                  const double *d2omega_dgamma2, const double *d2omega_drho_dgamma,
+                                  const double *d2kappa_drho2, const double *rho_t, const double *gamma_t,
+                                  int ngrids, int ntrial)
+{
+        if (ngrids <= 0 || ntrial <= 0) {
+                return;
+        }
+        if (ntrial == 1) {
+                VXC_vv10nlc_hessian_eval_f_t_one(f_rho_t, f_gamma_t, NULL, grid_coord, grid_weight, rho, omega,
+                                                 kappa, U, W, A_, B_, C_, domega_drho, domega_dgamma,
+                                                 dkappa_drho, d2omega_drho2, d2omega_dgamma2,
+                                                 d2omega_drho_dgamma, d2kappa_drho2, rho_t, gamma_t, ngrids);
+                return;
+        }
+        const int nt = ntrial;
+        double *pqu = malloc(sizeof(double) * ngrids * 3 + 1);
+        double *pp = pqu;
+        double *qq = pp + ngrids;
+        double *uu = qq + ngrids;
+        for (int i = 0; i < ngrids; i++) {
+                pp[i] = rho[i] * domega_drho[i];
+                qq[i] = rho[i] * dkappa_drho[i];
+                uu[i] = rho[i] * domega_dgamma[i];
+        }
+        VV10TrialPoints p = vv10_trial_points(grid_coord, omega, kappa, pp, qq, uu, ngrids);
+        free(pqu);
+        const int nb = p.n / VV10_BLK;
+#pragma omp parallel for schedule(static)
+        for (int t = 0; t < nt; t++) {
+                for (int i = 0; i < ngrids; i++) {
+                        f_rho_t[(size_t)t * ngrids + i] = 0;
+                        f_gamma_t[(size_t)t * ngrids + i] = 0;
+                }
+        }
+        const size_t bufsize = (size_t)VV10_LDM * VV10_LDM + (size_t)VV10_LDM * nt * 2;
+        double *bufs = malloc(sizeof(double) * bufsize * omp_get_max_threads());
+        VV10_ROUND_ROBIN(nb,
+                vv10_f_t_many_diag(&p, bufs + bufsize * omp_get_thread_num(), f_rho_t, f_gamma_t,
+                                   rho_t, gamma_t, grid_weight, ngrids, nt, A),
+                vv10_f_t_many_tile(&p, bufs + bufsize * omp_get_thread_num(), f_rho_t, f_gamma_t,
+                                   rho_t, gamma_t, grid_weight, ngrids, nt, A, B));
+        free(bufs);
+        free(p.x);
+
+        // the local terms, as VXC_vv10nlc_hessian_eval_f_t_one, and the factor -1.5 of Phi
+        double *loc = malloc(sizeof(double) * ngrids * 3 + 1);
+        double *l_rr = loc;
+        double *l_gr = l_rr + ngrids;
+        double *l_gg = l_gr + ngrids;
+#pragma omp parallel for schedule(static)
+        for (int i = 0; i < ngrids; i++) {
+                const double rho_i = rho[i];
+                const double U_i = U[i];
+                const double W_i = W[i];
+                const double domega_drho_i = domega_drho[i];
+                const double domega_dgamma_i = domega_dgamma[i];
+                const double dkappa_drho_i = dkappa_drho[i];
+                l_rr[i] = 2 * domega_drho_i * W_i + 2 * dkappa_drho_i * U_i
+                          + rho_i * (d2omega_drho2[i] * W_i + d2kappa_drho2[i] * U_i
+                                     + dkappa_drho_i * dkappa_drho_i * A_[i]
+                                     + domega_drho_i * domega_drho_i * C_[i]
+                                     + 2 * domega_drho_i * dkappa_drho_i * B_[i]);
+                l_gr[i] = domega_dgamma_i * W_i
+                          + rho_i * (d2omega_drho_dgamma[i] * W_i
+                                     + domega_dgamma_i * (dkappa_drho_i * B_[i] + domega_drho_i * C_[i]));
+                l_gg[i] = rho_i * (d2omega_dgamma2[i] * W_i + domega_dgamma_i * domega_dgamma_i * C_[i]);
+        }
+#pragma omp parallel for schedule(static)
+        for (int t = 0; t < nt; t++) {
+                double *fr = f_rho_t + (size_t)t * ngrids;
+                double *fg = f_gamma_t + (size_t)t * ngrids;
+                const double *rt = rho_t + (size_t)t * ngrids;
+                const double *gt = gamma_t + (size_t)t * ngrids;
+                for (int i = 0; i < ngrids; i++) {
+                        fr[i] = -1.5 * fr[i] + l_rr[i] * rt[i] + l_gr[i] * gt[i];
+                        fg[i] = -1.5 * fg[i] + l_gr[i] * rt[i] + l_gg[i] * gt[i];
+                }
+        }
+        free(loc);
 }
 
 /* The motion of the points in the pair sums of the grid response of the TDDFT gradients' VV10 terms, contracted

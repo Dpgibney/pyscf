@@ -658,6 +658,25 @@ class KnownValues(unittest.TestCase):
 
         assert np.linalg.norm(test_dF - reference_dF) < 5e-8
 
+    def test_vv10_f_t_many(self):
+        # f_t of several trial densities (the pair matrices of each pair once,
+        # applied in dgemm) against f_t_one of each density (the sums of each
+        # pair once), on a grid whose last block of 128 points is partial
+        from pyscf.hessian import rks as rks_hess
+        mf = make_mf(mol, vv10_only = True, density_fitting = True, nlcgrid = (14,50))
+        vv = rks_hess._vv10_hess_data(mf, mol, mf.make_rdm1(), 2000)
+        assert vv.ngrids % 128 != 0
+        rng = np.random.default_rng(3)
+        gamma = (vv.nabla_rho**2).sum(axis=0)
+        rho_t = vv.rho * rng.standard_normal((3, vv.ngrids))
+        gamma_t = gamma * rng.standard_normal((3, vv.ngrids))
+        f_rho_t, f_gamma_t = vv.f_t(rho_t, gamma_t)
+        for t in range(3):
+            ref = vv.f_t_one(rho_t[t], gamma_t[t])
+            for x, y in zip((f_rho_t[t], f_gamma_t[t]), ref[:2]):
+                assert abs(y).max() > 1e-3
+                assert abs(x - y).max() / abs(y).max() < 1e-12
+
 if __name__ == "__main__":
     print("Full Tests for RKS Hessian with VV10")
     unittest.main()

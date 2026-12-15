@@ -408,7 +408,9 @@ class KnownValues(unittest.TestCase):
         rho_t = rho1[0]
         gamma_t = 2 * numpy.einsum('xg,xg->g', vv.nabla_rho, rho1[1:4])
         f_rho_t, f_gamma_t, S = vv.f_t_one(rho_t, gamma_t)
-        for x, ref in zip((f_rho_t, f_gamma_t), vv.f_t(rho_t[None], gamma_t[None])):
+        # (f_t takes one density to f_t_one: two copies go through its pair matrices)
+        for x, ref in zip((f_rho_t, f_gamma_t), vv.f_t(numpy.vstack((rho_t, rho_t)),
+                                                       numpy.vstack((gamma_t, gamma_t)))):
             self.assertTrue(abs(ref).max() > 1e-3)
             self.assertAlmostEqual(abs(x - ref[0]).max() / abs(ref).max(), 0, 12)
 
@@ -420,15 +422,15 @@ class KnownValues(unittest.TestCase):
                 two(vv.omega), two(vv.kappa), two(vv.U), two(vv.W), two(vv.A), two(vv.B),
                 two(vv.C), two(vv.domega_drho, zero), two(vv.domega_dgamma, zero),
                 two(vv.dkappa_drho, zero), two(vv.d2omega_drho2), two(vv.d2omega_dgamma2),
-                two(vv.d2omega_drho_dgamma), two(vv.d2kappa_drho2), two(rho_t, zero),
-                two(gamma_t, zero))
-        f_rho_t = numpy.empty(2*n)
-        f_gamma_t = numpy.empty(2*n)
+                two(vv.d2omega_drho_dgamma), two(vv.d2kappa_drho2),
+                numpy.vstack([two(rho_t, zero)] * 2), numpy.vstack([two(gamma_t, zero)] * 2))
+        f_rho_t = numpy.empty((2, 2*n))
+        f_gamma_t = numpy.empty((2, 2*n))
         libdft.VXC_vv10nlc_hessian_eval_f_t(
             f_rho_t.ctypes.data_as(ctypes.c_void_p), f_gamma_t.ctypes.data_as(ctypes.c_void_p),
             *[numpy.ascontiguousarray(x).ctypes.data_as(ctypes.c_void_p) for x in args],
-            ctypes.c_int(2*n), ctypes.c_int(1))
-        ref = vv.rho * f_rho_t[:n]
+            ctypes.c_int(2*n), ctypes.c_int(2))
+        ref = vv.rho * f_rho_t[0,:n]
         self.assertTrue(abs(ref).max() > 1e-4)
         self.assertAlmostEqual(abs(S - ref).max() / abs(ref).max(), 0, 12)
 

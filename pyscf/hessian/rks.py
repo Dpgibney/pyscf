@@ -1176,7 +1176,8 @@ class _VV10HessData:
 
     def f_t(self, rho_t, gamma_t):
         '''f_rho_t, f_gamma_t [ntrial,ngrids] of the trial densities rho_t, gamma_t [ntrial,ngrids]
-        (VXC_vv10nlc_hessian_eval_f_t)'''
+        (VXC_vv10nlc_hessian_eval_f_t: each pair once, its pair kernels applied to all the densities in
+        dgemm; one density: VXC_vv10nlc_hessian_eval_f_t_one)'''
         rho_t = numpy.ascontiguousarray(rho_t, dtype=numpy.double)
         gamma_t = numpy.ascontiguousarray(gamma_t, dtype=numpy.double)
         ntrial = rho_t.shape[0]
@@ -1195,10 +1196,10 @@ class _VV10HessData:
         return f_rho_t, f_gamma_t
 
     def f_t_one(self, rho_t, gamma_t):
-        '''f_rho_t, f_gamma_t [ngrids] of one trial density rho_t, gamma_t [ngrids], as f_t but each pair once
-        (VXC_vv10nlc_hessian_eval_f_t_one), and S = rho X0 [ngrids]: the change of rho E (E the pair sums) with
-        the trial density at the other point of each pair alone, a part of f_rho_t, which the grid response of
-        the TDDFT gradients takes (grad.tdrks._vv10_grid_response)'''
+        '''f_rho_t, f_gamma_t [ngrids] of one trial density rho_t, gamma_t [ngrids], as f_t (from three sums
+        per point, each pair once: VXC_vv10nlc_hessian_eval_f_t_one), and S = rho X0 [ngrids]: the change of
+        rho E (E the pair sums) with the trial density at the other point of each pair alone, a part of f_rho_t,
+        which the grid response of the TDDFT gradients takes (grad.tdrks._vv10_grid_response)'''
         rho_t = numpy.ascontiguousarray(rho_t, dtype=numpy.double)
         gamma_t = numpy.ascontiguousarray(gamma_t, dtype=numpy.double)
         assert rho_t.shape == gamma_t.shape == (self.ngrids,)
