@@ -1063,7 +1063,7 @@ class _VV10HessData:
             grids = mf.nlcgrids
         ni = mf._numint
         self.coords_full = grids.coords
-        self.mol_data = (mol._atm.copy(), mol._bas.copy(), mol._env.copy())
+        self.mol_data = tuple(x.copy() for x in _vv10_mol_key(mol))
         self.dm0 = dm0
         self.nlc_pars = nlc_pars
         kappa_prefactor = nlc_pars[0] * 1.5 * numpy.pi * (9 * numpy.pi)**(-1.0/6.0)
@@ -1112,7 +1112,7 @@ class _VV10HessData:
     def matches(self, mol, grids, dm0, nlc_pars):
         return (grids.coords is self.coords_full and self.nlc_pars == nlc_pars and
                 all(numpy.array_equal(a, b) for a, b in
-                    zip((mol._atm, mol._bas, mol._env), self.mol_data)) and
+                    zip(_vv10_mol_key(mol), self.mol_data)) and
                 numpy.array_equal(dm0, self.dm0))
 
     def grid_response_pair(self, natm, with_d2e=False, keep=False):
@@ -1255,6 +1255,14 @@ def _vv10_response_grids(mf):
     if grids is None:
         grids = mf.nlcgrids
     return grids
+
+def _vv10_mol_key(mol):
+    '''mol._atm, mol._bas and mol._env as the cache of _VV10HessData compares them: _env without the slot
+    AS_RINV_ORIG_ATOM, which mol.with_rinv_at_nucleus (the derivatives of the nuclear attraction) sets and leaves
+    set, so that the data of one gradient serve the next gradient of the same molecule'''
+    env = mol._env.copy()
+    env[gto.mole.AS_RINV_ORIG_ATOM] = 0
+    return mol._atm, mol._bas, env
 
 def _vv10_hess_data(mf, mol, dm0, max_memory, grids=None):
     '''The _VV10HessData of mf for the density dm0 on grids (mf.nlcgrids by default), from

@@ -389,6 +389,42 @@ class KnownValues(unittest.TestCase):
         self.assertIn('    CPHF done after ', text[0.])
         self.assertAlmostEqual(abs(g[0.] - g[lib.logger.PROGRESS_AFTER]).max(), 0, 12)
 
+    def test_vv10_second_nlcgrids(self):
+        # The VV10 part of the Z-vector's response on mf.second_nlcgrids
+        # (set_second_nlcgrids, as the Hessians' CPHF): the excitation energies
+        # leave VV10 out and the gradient's fixed-grid VV10 terms stay on
+        # mf.nlcgrids, so only the Z-vector moves; within 1e-6 of the gradient
+        # on mf.nlcgrids, and not the same
+        mol1 = gto.M(atom='O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587', basis='6-31g',
+                     verbose=0)
+        mf = dft.RKS(mol1, xc='wb97m-v')
+        mf.grids.atom_grid = (50, 194)
+        mf.nlcgrids.atom_grid = (50, 194)
+        mf.kernel()
+        td = mf.TDA().set(nstates=2, conv_tol=1e-8).run()
+        ref = td.nuc_grad_method().kernel(state=1)
+        mf.set_second_nlcgrids(1)
+        test = td.nuc_grad_method().kernel(state=1)
+        self.assertTrue(1e-12 < abs(test - ref).max() < 1e-6)
+
+    def test_vv10_data_kept(self):
+        # The ground-state VV10 data of one gradient (_VV10HessData, kept on
+        # mf.nlcgrids) serve the next gradient of the same molecule: the slot
+        # AS_RINV_ORIG_ATOM of mol._env, which the derivatives of the nuclear
+        # attraction set and leave set (mol.with_rinv_at_nucleus), is not part
+        # of the cache's key
+        mol1 = gto.M(atom='O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587', basis='6-31g',
+                     verbose=0)
+        mf = dft.RKS(mol1, xc='wb97m-v')
+        mf.nlcgrids.atom_grid = (14, 50)
+        mf.kernel()
+        td = mf.TDA().set(nstates=1).run()
+        g1 = td.nuc_grad_method().kernel()
+        vv = mf.nlcgrids._vv10_hess_data
+        g2 = td.nuc_grad_method().kernel()
+        self.assertIs(mf.nlcgrids._vv10_hess_data, vv)
+        self.assertAlmostEqual(abs(g2 - g1).max(), 0, 12)
+
     def test_vv10_f_t_one(self):
         # The f_t kernel of one trial density (each pair once) against that of
         # several, and its S against the f_t kernel on two copies of the points,

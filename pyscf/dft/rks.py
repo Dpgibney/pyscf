@@ -576,6 +576,12 @@ class KohnShamDFT:
         Level 1 is the one to use: level 0 moved a soft mode of H2PO4- in SMD
         water by 0.18 cm^-1 (level 1: 0.001), and saves 7% of a caffeine
         Hessian with seminumerical K in the response (1867 against 2041 s).
+        TDA/TDDFT gradients take it for the VV10 response of their Z-vector
+        equations (the excitation energies leave VV10 out, and the gradient's
+        own VV10 terms stay on self.nlcgrids): level 1 took the TDA gradient of
+        caffeine (wB97M-V/def2-SVP) from 477 to 193 s on the default grids
+        (from 180 to 135 s with nlcgrids (50,194)) and moved it by 2.1e-7
+        Eh/Bohr at most (3.6e-7); level 0 by 2.6e-6 (3.2e-6).
 
         Args:
             level : int or str or gen_grid.Grids

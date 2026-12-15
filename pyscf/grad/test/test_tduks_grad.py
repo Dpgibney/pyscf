@@ -302,6 +302,21 @@ class KnownValues(unittest.TestCase):
         dg = _check_grid_response(self, 'wb97m-v', charge=1, nlcgrids=(14, 50))
         self.assertTrue(abs(dg[0,2]) > 1e-4)
 
+    def test_vv10_second_nlcgrids(self):
+        # As test_tdrks_grad: the VV10 part of the Z-vector's response on
+        # mf.second_nlcgrids, for the cation
+        mol1 = gto.M(atom='O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587', basis='6-31g',
+                     charge=1, spin=1, verbose=0)
+        mf = dft.UKS(mol1, xc='wb97m-v')
+        mf.grids.atom_grid = (50, 194)
+        mf.nlcgrids.atom_grid = (50, 194)
+        mf.kernel()
+        td = mf.TDA().set(nstates=2, conv_tol=1e-8).run()
+        ref = td.nuc_grad_method().kernel(state=1)
+        mf.set_second_nlcgrids(1)
+        test = td.nuc_grad_method().kernel(state=1)
+        self.assertTrue(1e-12 < abs(test - ref).max() < 1e-6)
+
     def test_progress_lines(self):
         # The lines of the Krylov solver of the Z-vector equations (UCPHF,
         # scf.cphf._KrylovLines), as test_tdrks_grad
