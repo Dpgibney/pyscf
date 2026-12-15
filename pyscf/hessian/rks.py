@@ -1194,6 +1194,44 @@ class _VV10HessData:
                 ctypes.c_int(self.ngrids), ctypes.c_int(ntrial))
         return f_rho_t, f_gamma_t
 
+    def f_t_one(self, rho_t, gamma_t):
+        '''f_rho_t, f_gamma_t [ngrids] of one trial density rho_t, gamma_t [ngrids], as f_t but each pair once
+        (VXC_vv10nlc_hessian_eval_f_t_one), and S = rho X0 [ngrids]: the change of rho E (E the pair sums) with
+        the trial density at the other point of each pair alone, a part of f_rho_t, which the grid response of
+        the TDDFT gradients takes (grad.tdrks._vv10_grid_response)'''
+        rho_t = numpy.ascontiguousarray(rho_t, dtype=numpy.double)
+        gamma_t = numpy.ascontiguousarray(gamma_t, dtype=numpy.double)
+        assert rho_t.shape == gamma_t.shape == (self.ngrids,)
+        out = [numpy.empty(self.ngrids) for i in range(3)]
+        args = (self.coords, self.weights, self.rho, self.omega, self.kappa,
+                self.U, self.W, self.A, self.B, self.C,
+                self.domega_drho, self.domega_dgamma, self.dkappa_drho,
+                self.d2omega_drho2, self.d2omega_dgamma2, self.d2omega_drho_dgamma,
+                self.d2kappa_drho2, rho_t, gamma_t)
+        with self._kernel_progress('VV10 pair kernel, 1 density'):
+            libdft.VXC_vv10nlc_hessian_eval_f_t_one(
+                *[x.ctypes.data_as(ctypes.c_void_p) for x in out + list(args)],
+                ctypes.c_int(self.ngrids))
+        return out
+
+    def pair_motion(self, natm, al, dk, dw):
+        '''sum_g w_g rho_g (al_g dE_g + dk_g dU_g + dw_g dW_g) [natm,3] for al, dk, dw [ngrids]: the motion of the
+        points in the pair sums E, U, W (the E, U, W of grid_response_pair, contracted), each pair once
+        (VXC_vv10nlc_hessian_eval_pair_motion); for the grid response of the TDDFT gradients'''
+        al, dk, dw = [numpy.ascontiguousarray(x, dtype=numpy.double) for x in (al, dk, dw)]
+        rw = numpy.ascontiguousarray(self.weights * self.rho)
+        V = numpy.empty((3, self.ngrids))
+        with self._kernel_progress('VV10 pair kernel, motion of the grid points'):
+            libdft.VXC_vv10nlc_hessian_eval_pair_motion(
+                *[x.ctypes.data_as(ctypes.c_void_p) for x in
+                  (V, self.coords, self.omega, self.kappa, rw, al, dk, dw, self.atm_idx)],
+                ctypes.c_int(self.ngrids))
+        de = numpy.zeros((natm, 3))
+        sel = self.atm_idx >= 0
+        for x in range(3):
+            de[:,x] = numpy.bincount(self.atm_idx[sel], weights=V[x,sel], minlength=natm)
+        return de
+
     def _kernel_progress(self, label):
         '''The progress lines of a compiled pair kernel (the counter of nr_numint.c, where the library has
         it: scf._vhf.oe_progress), written to the logger that _vv10_hess_data set'''

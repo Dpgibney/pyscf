@@ -389,11 +389,11 @@ class KnownValues(unittest.TestCase):
         self.assertIn('    CPHF done after ', text[0.])
         self.assertAlmostEqual(abs(g[0.] - g[lib.logger.PROGRESS_AFTER]).max(), 0, 12)
 
-    def test_vv10_f_t_source(self):
-        # S of the kernel over each pair once against the f_t kernel on two
-        # copies of the points, the first without trial density and without the
-        # derivatives of kappa and omega (its sums then have the derivatives at
-        # the other point alone)
+    def test_vv10_f_t_one(self):
+        # The f_t kernel of one trial density (each pair once) against that of
+        # several, and its S against the f_t kernel on two copies of the points,
+        # the first without trial density and without the derivatives of kappa
+        # and omega (its sums then have the derivatives at the other point alone)
         import ctypes
         from pyscf.dft.numint import libdft
         from pyscf.hessian import rks as rks_hess
@@ -407,7 +407,10 @@ class KnownValues(unittest.TestCase):
         rho1 = rks_hess._vv10_rho(mf._numint, mol, mf.nlcgrids, dmt[None], 1, 2000)[0][:,vv.mask]
         rho_t = rho1[0]
         gamma_t = 2 * numpy.einsum('xg,xg->g', vv.nabla_rho, rho1[1:4])
-        S = tdrks_grad._vv10_f_t_source(vv, rho_t, gamma_t)
+        f_rho_t, f_gamma_t, S = vv.f_t_one(rho_t, gamma_t)
+        for x, ref in zip((f_rho_t, f_gamma_t), vv.f_t(rho_t[None], gamma_t[None])):
+            self.assertTrue(abs(ref).max() > 1e-3)
+            self.assertAlmostEqual(abs(x - ref[0]).max() / abs(ref).max(), 0, 12)
 
         n = vv.ngrids
         zero = numpy.zeros(n)
@@ -428,6 +431,30 @@ class KnownValues(unittest.TestCase):
         ref = vv.rho * f_rho_t[:n]
         self.assertTrue(abs(ref).max() > 1e-4)
         self.assertAlmostEqual(abs(S - ref).max() / abs(ref).max(), 0, 12)
+
+    def test_vv10_pair_motion(self):
+        # The motion of the points in the pair sums E, U, W contracted in the
+        # kernel (each pair once) against E, U, W of the Hessians' kernel,
+        # contracted after it, for the coefficients of a trial density
+        from pyscf.hessian import rks as rks_hess
+        mf = dft.RKS(mol, xc='wb97m-v')
+        mf.nlcgrids.atom_grid = (14, 50)
+        mf.kernel()
+        vv = rks_hess._vv10_hess_data(mf, mol, mf.make_rdm1(), 2000)
+        c = mf.mo_coeff
+        nocc = mol.nelectron // 2
+        dmt = numpy.outer(c[:,nocc], c[:,nocc]) - numpy.outer(c[:,nocc-1], c[:,nocc-1])
+        rho1 = rks_hess._vv10_rho(mf._numint, mol, mf.nlcgrids, dmt[None], 1, 2000)[0][:,vv.mask]
+        gamma_t = 2 * numpy.einsum('xg,xg->g', vv.nabla_rho, rho1[1:4])
+        al = .5 + rho1[0] / vv.rho
+        dk = vv.dkappa_drho * rho1[0]
+        dw = vv.domega_drho * rho1[0] + vv.domega_dgamma * gamma_t
+        de = vv.pair_motion(mol.natm, al, dk, dw)
+        E, U, W = vv.grid_response_pair(mol.natm)
+        w_rho = vv.weights * vv.rho
+        ref = (E.dot(w_rho * al) + U.dot(w_rho * dk) + W.dot(w_rho * dw)).reshape(-1,3)
+        self.assertTrue(abs(ref).max() > 1e-4)
+        self.assertAlmostEqual(abs(de - ref).max() / abs(ref).max(), 0, 12)
 
     def test_vv10_kernel_not_implemented(self):
         mf = dft.RKS(mol, xc='wb97m-v').run()

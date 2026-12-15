@@ -84,8 +84,8 @@ def grad_elec(td_grad, x_y, singlet=True, atmlst=None,
             _contract_xc_kernel(td_grad, mf.xc, dmxpy,
                                 dmzoo, True, True, singlet, max_memory,
                                 nlc_terms=with_nlc)
-    # the VV10 responses at the points of the two _vv10_terms below, which the
-    # grid response takes (that of rho_P is half their sum)
+    # the VV10 responses (f_t and S) at the points of the two _vv10_terms below,
+    # which the grid response takes (those of rho_P are half their sums)
     nlc_f_t = [] if td_grad.grid_response else None
     if with_nlc:
         # The VV10 response of the difference density (of the total density
@@ -418,8 +418,9 @@ def _vv10_terms(td_grad, dms, with_vxc=False, max_memory=2000, f_t_kept=None):
     change dms[k] (symmetric) and f[k,1:] its AO derivatives, with the minus sign
     of the nuclear derivatives; with_vxc, vxc1 [3,nao,nao] the AO derivatives of
     the ground-state VV10 potential (grad.rks.get_nlc_vxc), otherwise None.
-    f_t_kept: a list to which the responses at the points of the mask,
-    (f_rho_t, f_gamma_t) [nset,ngrids] (_VV10HessData.f_t), are appended.
+    f_t_kept: (one density) a list to which the responses at the points of the
+    mask, (f_rho_t, f_gamma_t, S) [1,ngrids] (_VV10HessData.f_t_one), are
+    appended.
     '''
     from pyscf.hessian import rks as rks_hess
     mol = td_grad.mol
@@ -454,9 +455,15 @@ def _vv10_terms(td_grad, dms, with_vxc=False, max_memory=2000, f_t_kept=None):
     rho1 = None
     # The factor of 2 before the gamma_j^t term in equation (22)
     gamma_t = 2 * numpy.einsum('ig,tig->tg', vv.nabla_rho, nabla_rho_t)
-    f_rho_t, f_gamma_t = vv.f_t(rho_t, gamma_t)
-    if f_t_kept is not None:
-        f_t_kept.append((f_rho_t, f_gamma_t))
+    if nset == 1:
+        # one density (the calls of grad_elec): each pair once, with S
+        f_rho_t, f_gamma_t, S = [x[numpy.newaxis] for x in vv.f_t_one(rho_t[0], gamma_t[0])]
+        if f_t_kept is not None:
+            f_t_kept.append((f_rho_t, f_gamma_t, S))
+        S = None
+    else:
+        assert f_t_kept is None
+        f_rho_t, f_gamma_t = vv.f_t(rho_t, gamma_t)
     rho_t = gamma_t = None
     wv = numpy.zeros((nset, 4, vv.ngrids_full))
     wv[:,0,mask] = f_rho_t * vv.weights
@@ -633,29 +640,6 @@ def _grid_response(td_grad, dm0, dmP, dmT, singlet=True, max_memory=2000):
         dw = G = dG = None
     return de
 
-def _vv10_f_t_source(vv, rho_t, gamma_t):
-    '''S_i = sum_j w_j d(rho_i rho_j Phi_ij)/dq_j q_t,j on the points of vv
-    (hessian.rks._VV10HessData) for the trial density q_t = (rho_t, gamma_t):
-    the change of the pair sums of point i with the density at the other point
-    of each pair alone, rho_i times the response of vv.f_t with the derivatives
-    at the other point alone (VXC_vv10nlc_hessian_eval_f_t_source, each pair
-    once).'''
-    import ctypes
-    from pyscf.dft.numint import libdft
-    w_rho = vv.weights * vv.rho
-    a = numpy.ascontiguousarray(vv.weights * rho_t)
-    b = numpy.ascontiguousarray(w_rho * (vv.domega_drho * rho_t + vv.domega_dgamma * gamma_t))
-    c = numpy.ascontiguousarray(w_rho * vv.dkappa_drho * rho_t)
-    F = numpy.empty(vv.ngrids)
-    with vv._kernel_progress('VV10 pair kernel, grid response'):
-        libdft.VXC_vv10nlc_hessian_eval_f_t_source(
-            F.ctypes.data_as(ctypes.c_void_p),
-            *[numpy.ascontiguousarray(x).ctypes.data_as(ctypes.c_void_p)
-              for x in (vv.coords, vv.omega, vv.kappa)],
-            a.ctypes.data_as(ctypes.c_void_p), b.ctypes.data_as(ctypes.c_void_p),
-            c.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(vv.ngrids))
-    return vv.rho * F
-
 def _vv10_grid_response(td_grad, dmP, max_memory=2000, f_t=None):
     '''The grid response of the VV10 terms of the gradients (exclude_nlc), [natm,3]:
     of the ground-state VV10 energy and of int v_nlc[rho0] rho_P, rho_P the
@@ -673,12 +657,12 @@ def _vv10_grid_response(td_grad, dmP, max_memory=2000, f_t=None):
         distances of the pairs: sum_g w_g [(rho_g / 2 + rho_P,g) dE_g
                                            + rho_g (dkappa_g dU_g + domega_g dW_g)]
 
-    f_t: the response of f to q_P (the VV10 kernel), given as (f_rho_t, f_gamma_t)
-    on the points of the mask when the caller has it (grad_elec, from
-    _vv10_terms), otherwise from _VV10HessData.f_t; S_g: the change of the pair
-    sums with q_P at the other point of each pair (_vv10_f_t_source); dkappa,
-    domega: the changes of kappa and omega with q_P; dE, dU, dW: those of the pair
-    sums with the motion of the points (_VV10HessData.grid_response_pair).'''
+    f_t: the response of f to q_P (the VV10 kernel); S_g: the change of the pair
+    sums with q_P at the other point of each pair, given as (f_rho_t, f_gamma_t,
+    S) on the points of the mask when the caller has them (grad_elec, from
+    _vv10_terms), otherwise from _VV10HessData.f_t_one; dkappa, domega: the
+    changes of kappa and omega with q_P; dE, dU, dW: those of the pair sums with
+    the motion of the points (_VV10HessData.pair_motion, each pair once).'''
     from pyscf.hessian import rks as rks_hess
     mol = td_grad.mol
     mf = td_grad.base._scf
@@ -730,9 +714,8 @@ def _vv10_grid_response(td_grad, dmP, max_memory=2000, f_t=None):
     dgammaP = 2 * (numpy.einsum('dxg,xg->dg', drho0[:,1:4], rhoP[1:4])
                    + numpy.einsum('dxg,xg->dg', drhoP[:,1:4], nabla_rho))
     if f_t is None:
-        f_t = [x[0] for x in vv.f_t(rhoP[0][numpy.newaxis], gammaP[numpy.newaxis])]
-    f_rho_t, f_gamma_t = f_t
-    S = _vv10_f_t_source(vv, rhoP[0], gammaP)
+        f_t = vv.f_t_one(rhoP[0], gammaP)
+    f_rho_t, f_gamma_t, S = f_t
     f_rho = vv.f_rho
     f_gamma = vv.f_gamma
 
@@ -751,12 +734,9 @@ def _vv10_grid_response(td_grad, dmP, max_memory=2000, f_t=None):
           + f_rho * drhoP[:,0] + f_gamma * dgammaP)
     _add_point_motion_(de, vv.atm_idx, dq * w)
     dq = drho0 = drhoP = dgamma0 = dgammaP = None
-    # the distances of the pairs
-    E, U, W = vv.grid_response_pair(natm)
-    de += E.dot(w * (rho * .5 + rhoP[0])).reshape(natm,3)
-    de += U.dot(w * rho * vv.dkappa_drho * rhoP[0]).reshape(natm,3)
-    de += W.dot(w * rho * (vv.domega_drho * rhoP[0]
-                           + vv.domega_dgamma * gammaP)).reshape(natm,3)
+    # the distances of the pairs: the coefficients of dE, dU, dW over w rho
+    de += vv.pair_motion(natm, .5 + rhoP[0] / rho, vv.dkappa_drho * rhoP[0],
+                         vv.domega_drho * rhoP[0] + vv.domega_dgamma * gammaP)
     return de
 
 def _lda_eval_mat_(mol, vmat, ao, wv, mask, shls_slice, ao_loc):

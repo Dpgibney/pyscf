@@ -96,8 +96,8 @@ def grad_elec(td_grad, x_y, atmlst=None, max_memory=2000, verbose=logger.INFO):
     rho0, vxc, fxc = ni.cache_xc_kernel(mf.mol, mf.grids, mf.xc,
                                         mo_coeff, mo_occ, spin=1)
     with_nlc = tdrks_grad._check_nlc(td_grad)
-    # the VV10 responses at the points of the two _vv10_terms below, which the
-    # grid response takes (that of rho_P is half their sum)
+    # the VV10 responses (f_t and S) at the points of the two _vv10_terms below,
+    # which the grid response takes (those of rho_P are half their sums)
     nlc_f_t = [] if td_grad.grid_response else None
     f1vo, f1oo, vxc1, k1ao = \
             _contract_xc_kernel(td_grad, mf.xc, (dmxpya,dmxpyb),
