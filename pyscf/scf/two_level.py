@@ -54,6 +54,18 @@ from pyscf.scf import diis as scf_diis
 # conv_tol_grad
 MICRO_ETOL = .1
 MICRO_GTOL = .3
+# The cheap model's potential of a reference density is the last one it built
+# where that is known: the last micro build, and at the first reference the
+# last build of the cheap SCF if that was a full one (an SGX model on its final
+# grid). False: built again at every reference.
+REUSE_BUILDS = True
+# The DIIS of the first micro cycles starts from the last cycles of the cheap
+# SCF, at most this many (and one less than diis_space; those an SGX model made
+# on its final grid; held in at most SEED_MEMORY of max_memory): their Fock
+# matrices with the same shift as the micro cycles'. 0: from the reference
+# alone, at the second micro cycle.
+SEED_DIIS = 8
+SEED_MEMORY = .05
 # The model is also converged at a reference density where 2 |g|^2 / gap, a
 # bound of the energy left in its orbital gradient g at second order (twice
 # that of orbital-energy denominators no smaller than the gap), is below
@@ -164,6 +176,59 @@ def _tagged(v, like):
     return v
 
 
+class _CheapCycles:
+    '''The last cycles of the cheap SCF, from its callback: the density and the
+    potential of each (copies without what the SCF attaches to them but the
+    solvent terms, see _tagged; nseed of them and the last one, in at most
+    max_memory MB) and for an SGX model its grid level; of the last cycle also
+    the density and the potential as built, and whether that was a full build
+    on the final SGX grid.'''
+    def __init__(self, cheap, nseed, max_memory):
+        self.cheap = cheap
+        self.nseed = nseed
+        self.max_memory = max_memory
+        self.cycles = []
+        self.dm = self.vhf = None
+        self.full = False
+        self.callback = cheap.callback
+
+    def _level(self):
+        with_df = getattr(self.cheap, 'with_df', None)
+        if getattr(with_df, 'grids_level_f', None) is None:
+            return None
+        return getattr(getattr(with_df, 'grids', None), 'level', None)
+
+    def __call__(self, envs):
+        dm, vhf = envs['dm'], envs['vhf']
+        level = self._level()
+        if self.nseed > 0 and not self.cycles:
+            size = (numpy.size(dm) + numpy.size(vhf)
+                    + numpy.size(getattr(vhf, 'v_solvent', None))) * 8e-6
+            self.nseed = max(0, min(self.nseed, int(self.max_memory / max(size, 1e-9)) - 1))
+        if self.nseed > 0:
+            self.cycles.append((numpy.array(dm), _tagged(numpy.array(vhf), vhf), level))
+            del self.cycles[:-self.nseed-1]
+        self.dm, self.vhf = dm, vhf
+        with_df = getattr(self.cheap, 'with_df', None)
+        self.full = (bool(getattr(self.cheap, '_veff_full_build', None)) and level is not None
+                     and level == with_df.grids_level_f)
+        if callable(self.callback):
+            self.callback(envs)
+
+    def at_reference(self, dm):
+        '''The potential the cheap SCF built for dm, the density it ended with,
+        if that was a full build (else None), and the densities and potentials
+        of the cycles before it that are of the same kind (for an SGX model: on
+        the grid it has now)'''
+        same = (self.dm is not None
+                and abs(numpy.asarray(self.dm) - numpy.asarray(dm)).max() < 1e-10)
+        vhf = self.vhf if same and self.full else None
+        cycles = self.cycles[:-1] if same else self.cycles
+        level = self._level()
+        self.dm = self.vhf = self.cycles = None
+        return vhf, [(d, v) for d, v, lev in cycles if lev == level]
+
+
 def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
            callback=None, conv_check=True, **kwargs):
     '''The SCF of mf by the two-level scheme, with the arguments and the
@@ -211,11 +276,19 @@ def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
     level_energy = getattr(with_df, 'grids_level_energy', None)
     if level_energy is not None:
         with_df.grids_level_energy = None
+    # its last cycles: the potential of its solution and the start of the micro cycles' DIIS
+    recorded = None
+    if REUSE_BUILDS or SEED_DIIS > 0:
+        recorded = _CheapCycles(cheap, min(SEED_DIIS, mf.diis_space - 1),
+                                SEED_MEMORY * mf.max_memory)
+        cheap.callback = recorded
     try:
         cheap.kernel(dm0=dm0)
     finally:
         if level_energy is not None:
             with_df.grids_level_energy = level_energy
+        if recorded is not None:
+            cheap.callback = recorded.callback
     if not cheap.converged:
         log.warn('two-level SCF: the cheap model did not converge')
     dm = cheap.make_rdm1()
@@ -240,6 +313,13 @@ def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
             sgx.build(level=level)
         if hasattr(obj, '_in_scf'):
             obj._in_scf = False
+    # the cheap model's potential of dm where it is at hand, and the cycles before it
+    vx_next, seeds = None, []
+    if recorded is not None:
+        vx_next, seeds = recorded.at_reference(dm)
+        recorded = None
+        if not REUSE_BUILDS:
+            vx_next = None
 
     def gnorm(fock):
         return numpy.linalg.norm(mf.get_grad(mo_coeff, mo_occ, fock))
@@ -277,8 +357,11 @@ def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
             break
 
         # micro cycles on h + V[D_ref] + (V_cheap[D] - V_cheap[D_ref])
-        vx = _veff_at_reference(cheap, mf, mol, dm, vref)
-        ncheap += 1
+        if vx_next is not None:
+            vx = vx_next
+        else:
+            vx = _veff_at_reference(cheap, mf, mol, dm, vref)
+            ncheap += 1
         ex_ref = cheap.energy_tot(dm, h1e, vx)
         dm_ref = dm
         vref_a = numpy.asarray(vref)
@@ -289,10 +372,21 @@ def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
         mf_diis.rollback = mf.diis_space_rollback
         mf_diis.damp = mf.diis_damp
         mf_diis.Corth = x_orth
+        diis_start = None
+        if seeds:
+            # the cheap SCF's last cycles as the history of this DIIS, which then acts from
+            # the first micro cycle, the reference, on
+            for dm_k, vx_k in seeds:
+                v = _tagged(vref_a + (numpy.asarray(vx_k) - vx_ref), vx_k)
+                mf.get_fock(h1e, s1e, v, dm_k, 0, mf_diis, diis_start_cycle=0)
+            log.debug('  DIIS of the micro cycles from the last %d cycles of the cheap SCF',
+                      len(seeds))
+            diis_start = 0
+            seeds = v = None
         e_micro = e_tot
         vhf = _tagged(vref_a, vx)
         for micro in range(mf.two_level_micro_cycles):
-            f = mf.get_fock(h1e, s1e, vhf, dm, micro, mf_diis)
+            f = mf.get_fock(h1e, s1e, vhf, dm, micro, mf_diis, diis_start_cycle=diis_start)
             mo_energy, mo_coeff = mf.eig(f, s1e, x=x_orth)
             mo_occ = mf.get_occ(mo_energy, mo_coeff)
             dm = mf.make_rdm1(mo_coeff, mo_occ)
@@ -310,6 +404,8 @@ def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
             if abs(e_micro-e_last) < conv_tol * MICRO_ETOL and g < conv_tol_grad * MICRO_GTOL:
                 break
         e_pred = e_micro
+        # the last micro build is the cheap model's potential of the next reference
+        vx_next = vx if REUSE_BUILDS else None
         cput1 = log.timer('micro cycles of reference %d' % (cycle+1), *cput1)
 
     if scf_conv and conv_check:

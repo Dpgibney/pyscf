@@ -1110,9 +1110,64 @@ H     0    0.757    0.587'''
         self.assertTrue(mf.converged)
         self.assertEqual(len(calls), 1)
         self.assertEqual(mf.with_df.grids_level_energy, 2)
-        self.assertEqual(sum(1 for x in dmax if x == 0), mf.cycles - 1)
+        # the cheap model's potential of every reference is at hand (the last build of its
+        # SCF, a full one on the final grid, then the last micro build): none is built
+        self.assertEqual(sum(1 for x in dmax if x == 0), 0)
         # every build of the model on the final SGX grid
         self.assertEqual(mf.with_df.grids.level, mf.with_df.grids_level_f)
+        # without that, it is built at each reference that micro cycles follow, with the J and
+        # K of the model's own build there (an incremental build with no change of the density)
+        from pyscf.scf import two_level
+        mf = make()
+        mf.two_level = True
+        del dmax[:]
+        with lib.temporary_env(two_level, REUSE_BUILDS=False):
+            with lib.temporary_env(type(mf.with_df), get_jk=counted_jk):
+                e = mf.kernel()
+        self.assertAlmostEqual(e, e_ref, 8)
+        self.assertEqual(sum(1 for x in dmax if x == 0), mf.cycles - 1)
+
+    def test_two_level_cheap_builds(self):
+        # The potentials the cheap model has built are not built again (REUSE_BUILDS), and the
+        # micro cycles' DIIS starts from the cheap SCF's last cycles (SEED_DIIS): the same
+        # solution from no more builds of the cheap model, with every choice of the two
+        from pyscf import dft
+        from pyscf.scf import two_level
+        mol = gto.M(atom='O 0 0 0.12; H 0 0.76 -0.47; H 0 -0.76 -0.47; F 0.3 0.2 2.1',
+                    basis='631g*', charge=0, spin=1, verbose=0)
+        mol0 = gto.M(atom='O 0 0 0.12; H 0 0.76 -0.47; H 0 -0.76 -0.47; F 0.3 0.2 2.1',
+                     basis='631g*', charge=-1, verbose=0)
+        for make in (lambda: dft.RKS(mol0, xc='wb97x'), lambda: dft.UKS(mol, xc='b3lyp'),
+                     lambda: dft.ROKS(mol, xc='pbe'), lambda: dft.RKS(mol0, xc='pbe0').PCM(),
+                     lambda: dft.RKS(mol0, xc='b3lyp').RIJCOSX()):
+            mf = make().set(conv_tol=1e-11)
+            e_ref = mf.kernel()
+            builds = {}
+            for reuse, seed in ((False, 0), (True, 0), (False, 8), (True, 8), (True, 2)):
+                mf = make().set(conv_tol=1e-10, two_level=True)
+                cheap = mf.two_level_scf = two_level.cheap_scf(mf)
+                seen = []
+                def callback(envs):
+                    seen.append(envs['cycle'])
+                cheap.callback = callback
+                count = [0]
+                get_veff = cheap.get_veff
+                def counted(*args, **kwargs):
+                    count[0] += 1
+                    return get_veff(*args, **kwargs)
+                cheap.get_veff = counted
+                with lib.temporary_env(two_level, REUSE_BUILDS=reuse, SEED_DIIS=seed):
+                    e = mf.kernel()
+                self.assertTrue(mf.converged)
+                self.assertAlmostEqual(e, e_ref, 8)
+                # the cheap model's own callback is called, and is its own again afterwards
+                self.assertEqual(seen, list(range(cheap.cycles)))
+                self.assertIs(cheap.callback, callback)
+                # its builds after its SCF (which makes one per cycle and one before them)
+                builds[reuse, seed] = count[0] - cheap.cycles - 1
+            # the cheap SCF's last build is the potential of the first reference
+            self.assertLess(builds[True, 0], builds[False, 0])
+            self.assertLess(builds[True, 8], builds[False, 0])
 
     def test_init_guess_pre_scf_grids_and_fit(self):
         from pyscf import dft

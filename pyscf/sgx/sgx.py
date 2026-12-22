@@ -261,6 +261,10 @@ class _SGXHF:
 
         return vj, vk
 
+    # whether the last get_veff was a full build (not an incremental one on the last potential):
+    # for scf.two_level, which then has no need to build the potential of that density again
+    _veff_full_build = None
+
     def get_veff(self, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
         with self.with_full_dm(dm, dm_last) as will_reset:
             if will_reset:
@@ -269,6 +273,7 @@ class _SGXHF:
             veff = super().get_veff(
                 mol=mol, dm=dm, dm_last=dm_last, vhf_last=vhf_last, hermi=hermi
             )
+            self._veff_full_build = bool(will_reset)
         return veff
 
     @contextlib.contextmanager
