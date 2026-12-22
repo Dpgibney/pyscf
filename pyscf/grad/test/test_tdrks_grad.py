@@ -445,8 +445,9 @@ class KnownValues(unittest.TestCase):
         gamma_t = 2 * numpy.einsum('xg,xg->g', vv.nabla_rho, rho1[1:4])
         f_rho_t, f_gamma_t, S = vv.f_t_one(rho_t, gamma_t)
         # (f_t takes one density to f_t_one: two copies go through its pair matrices)
-        for x, ref in zip((f_rho_t, f_gamma_t), vv.f_t(numpy.vstack((rho_t, rho_t)),
-                                                       numpy.vstack((gamma_t, gamma_t)))):
+        with lib.temporary_env(rks_hess, VV10_SINGLE_PRECISION=False):
+            f_t_two = vv.f_t(numpy.vstack((rho_t, rho_t)), numpy.vstack((gamma_t, gamma_t)))
+        for x, ref in zip((f_rho_t, f_gamma_t), f_t_two):
             self.assertTrue(abs(ref).max() > 1e-3)
             self.assertAlmostEqual(abs(x - ref[0]).max() / abs(ref).max(), 0, 12)
 
@@ -465,7 +466,7 @@ class KnownValues(unittest.TestCase):
         libdft.VXC_vv10nlc_hessian_eval_f_t(
             f_rho_t.ctypes.data_as(ctypes.c_void_p), f_gamma_t.ctypes.data_as(ctypes.c_void_p),
             *[numpy.ascontiguousarray(x).ctypes.data_as(ctypes.c_void_p) for x in args],
-            ctypes.c_int(2*n), ctypes.c_int(2))
+            ctypes.c_int(2*n), ctypes.c_int(2), ctypes.c_int(0))
         ref = vv.rho * f_rho_t[0,:n]
         self.assertTrue(abs(ref).max() > 1e-4)
         self.assertAlmostEqual(abs(S - ref).max() / abs(ref).max(), 0, 12)

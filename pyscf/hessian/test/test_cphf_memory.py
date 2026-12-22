@@ -76,13 +76,22 @@ class KnownValues(unittest.TestCase):
         a = lib.einsum('pa,kai->kpi', mf.mo_coeff, x)
         dm = numpy.matmul(a, mocc.T)
         dm = dm + dm.transpose(0,2,1)
-        ref = rks_hess.get_vnlc_resp(mf, mol, mf.mo_coeff, mf.mo_occ, dm, 2000)
-        ref = numpy.matmul(mf.mo_coeff.T, numpy.matmul(ref, mocc))
-        self.assertGreater(abs(ref).max(), 1e-4)
+        # (the pair sums of several dms in double precision: with VV10_SINGLE_PRECISION, the default,
+        # a batch of one dm, which takes the sums of one density in double precision, differs from a
+        # batch of several by the rounding of their products)
+        with lib.temporary_env(rks_hess, VV10_SINGLE_PRECISION=False):
+            ref = rks_hess.get_vnlc_resp(mf, mol, mf.mo_coeff, mf.mo_occ, dm, 2000)
+            ref = numpy.matmul(mf.mo_coeff.T, numpy.matmul(ref, mocc))
+            self.assertGreater(abs(ref).max(), 1e-4)
+            for max_memory in (2000, 1):
+                out = rks_hess.get_vnlc_resp_mo(mf, mol, mf.mo_coeff, mf.mo_occ, a, max_memory,
+                                                numpy.zeros_like(ref))
+                self.assertLess(abs(out - ref).max(), 1e-11 * abs(ref).max(), max_memory)
+        self.assertTrue(rks_hess.VV10_SINGLE_PRECISION)
         for max_memory in (2000, 1):
             out = rks_hess.get_vnlc_resp_mo(mf, mol, mf.mo_coeff, mf.mo_occ, a, max_memory,
                                             numpy.zeros_like(ref))
-            self.assertLess(abs(out - ref).max(), 1e-11 * abs(ref).max(), max_memory)
+            self.assertLess(abs(out - ref).max(), 1e-6 * abs(ref).max(), max_memory)
 
     def test_vind_mo_vnlc_path(self):
         # vind_mo takes VV10 from the factors, and through the chunks' AO matrices where that path

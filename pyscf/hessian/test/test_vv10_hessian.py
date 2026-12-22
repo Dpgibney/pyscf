@@ -15,6 +15,7 @@
 import unittest
 import numpy as np
 import pyscf
+from pyscf import lib
 from pyscf.dft import rks
 from pyscf.hessian.rks import _get_vnlc_deriv1, _get_vnlc_deriv1_numerical, \
                               _get_enlc_deriv2, _get_enlc_deriv2_numerical
@@ -670,12 +671,56 @@ class KnownValues(unittest.TestCase):
         gamma = (vv.nabla_rho**2).sum(axis=0)
         rho_t = vv.rho * rng.standard_normal((3, vv.ngrids))
         gamma_t = gamma * rng.standard_normal((3, vv.ngrids))
-        f_rho_t, f_gamma_t = vv.f_t(rho_t, gamma_t)
+        with lib.temporary_env(rks_hess, VV10_SINGLE_PRECISION=False):
+            f_rho_t, f_gamma_t = vv.f_t(rho_t, gamma_t)
         for t in range(3):
             ref = vv.f_t_one(rho_t[t], gamma_t[t])
             for x, y in zip((f_rho_t[t], f_gamma_t[t]), ref[:2]):
                 assert abs(y).max() > 1e-3
                 assert abs(x - y).max() / abs(y).max() < 1e-12
+
+    def test_vv10_single_precision(self):
+        # The products of the pair kernels with several vectors in single
+        # precision (rks.VV10_SINGLE_PRECISION, the default: f_t of several
+        # trial densities, weight1_pair of the weight derivatives) against
+        # double precision; vectors beyond the range of single precision
+        # (times 2**200) stay in double precision; a Hessian with the grid
+        # response with and without it
+        from pyscf.hessian import rks as rks_hess
+        assert rks_hess.VV10_SINGLE_PRECISION
+        mf = make_mf(mol, vv10_only = True, density_fitting = True, nlcgrid = (14,50))
+        vv = rks_hess._vv10_hess_data(mf, mol, mf.make_rdm1(), 2000)
+        assert vv.ngrids % 128 != 0 and vv.ngrids > 512
+        rng = np.random.default_rng(5)
+        gamma = (vv.nabla_rho**2).sum(axis=0)
+        rho_t = vv.rho * rng.standard_normal((5, vv.ngrids))
+        gamma_t = gamma * rng.standard_normal((5, vv.ngrids))
+        dw = vv.weights * rng.standard_normal((7, vv.ngrids))
+        big = 2.**200
+        def kernels(single, scale=1):
+            with lib.temporary_env(rks_hess, VV10_SINGLE_PRECISION=single):
+                return [x / scale for x in (*vv.f_t(rho_t * scale, gamma_t * scale), *vv.weight1_pair(dw * scale))]
+        ref = kernels(False)
+        # (the vectors' random signs make the sums cancel: the rounding errors,
+        # 6e-8 of the products of a block, are a larger part of them than of
+        # the sums of a Hessian)
+        for x, y in zip(kernels(True), ref):
+            assert abs(y).max() > 1e-6
+            assert 1e-13 < abs(x - y).max() / abs(y).max() < 1e-5
+        for x, y in zip(kernels(True, big), ref):
+            assert abs(x - y).max() / abs(y).max() < 1e-14
+
+        mf = rks.RKS(mol, xc = 'wb97m-v')
+        mf.grids.atom_grid = (20, 50)
+        mf.nlcgrids.atom_grid = (14, 50)
+        mf.conv_tol = 1e-12
+        mf.kernel()
+        hess = []
+        for single in (False, True):
+            with lib.temporary_env(rks_hess, VV10_SINGLE_PRECISION=single):
+                hess.append(mf.Hessian().set(grid_response=True).kernel())
+        assert abs(hess[0]).max() > .1
+        assert 0 < abs(hess[1] - hess[0]).max() < 1e-9
 
 if __name__ == "__main__":
     print("Full Tests for RKS Hessian with VV10")

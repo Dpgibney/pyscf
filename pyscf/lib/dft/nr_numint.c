@@ -1274,7 +1274,9 @@ void VXC_vv10nlc_hessian_eval_f_t_one(double *f_rho_t, double *f_gamma_t, double
  * and the trial densities of both blocks go through it in dgemm, those of B to the sums of A and through its
  * transpose those of A to the sums of B: 8 multiply-adds per pair and trial density. The blocks and the
  * round-robin rounds of VXC_vv10nlc_sym (the sums in the same order for any number of threads); one trial density
- * goes to VXC_vv10nlc_hessian_eval_f_t_one. */
+ * goes to VXC_vv10nlc_hessian_eval_f_t_one. With single != 0 the products are sgemm's on the kernels and the
+ * weighted trial densities rounded to single precision, each added to the sums in double precision (see
+ * vv10_f_t_many_tile): a relative error of about 1e-7 of the sum of each pair of blocks, random in sign. */
 #define VV10_LDM        (2 * VV10_BLK)
 
 static void vv10_f_t_matrix(VV10TrialPoints *p, double *restrict M, int A, int B)
@@ -1356,9 +1358,51 @@ static void vv10_f_t_weighted(double *restrict Wt, const double *rho_t, const do
         }
 }
 
+/* C [VV10_BLK,nt] = op(M) W in single precision, added to f [nt,ngrids] in double precision (m rows) */
+void sgemm_(const char*, const char*, const int*, const int*, const int*, const float*, const float*, const int*,
+            const float*, const int*, const float*, float*, const int*);
+
+static void vv10_f_t_sgemm(const char trans, int m, int nt, const float *M, const float *W, float *C,
+                           double *f, int ngrids)
+{
+        const char TRANS_N = 'N';
+        const float S1 = 1;
+        const float S0 = 0;
+        const int ldm = VV10_LDM;
+        const int ldc = VV10_BLK;
+        sgemm_(&trans, &TRANS_N, &m, &nt, &ldm, &S1, M, &ldm, W, &ldm, &S0, C, &ldc);
+        for (int t = 0; t < nt; t++) {
+                double *restrict ft = f + (size_t)t * ngrids;
+                const float *restrict ct = C + (size_t)t * VV10_BLK;
+                for (int i = 0; i < m; i++) {
+                        ft[i] += ct[i];
+                }
+        }
+}
+
+/* x rounded to single precision; not 0 if a value is beyond VV10_SINGLE_MAX in size (or not a number): products
+ * of 2 VV10_BLK such values would leave the range of single precision, so the caller then takes the products in
+ * double precision. What rounds to 0 or loses digits below that range (1e-38) is, times a value within
+ * VV10_SINGLE_MAX, below 1e-20. */
+#define VV10_SINGLE_MAX 1e17
+
+static int vv10_to_single(float *restrict out, const double *restrict x, size_t n)
+{
+        int beyond = 0;
+        for (size_t i = 0; i < n; i++) {
+                out[i] = (float)x[i];
+                beyond |= !(fabs(x[i]) < VV10_SINGLE_MAX);
+        }
+        return beyond;
+}
+
 /* the pairs of blocks A and B (A != B), each once: the sums of A over the trial densities of B through M, those
- * of B over the trial densities of A through its transpose; buf: M, then the weighted trial densities of A and B */
-static void vv10_f_t_many_tile(VV10TrialPoints *p, double *buf, double *f_rho_t, double *f_gamma_t,
+ * of B over the trial densities of A through its transpose; buf: M, then the weighted trial densities of A and B.
+ * With sbuf (not NULL; M, the weighted trial densities of A and B, and VV10_BLK nt more), the products are made
+ * in single precision: M, computed in double precision, and the weighted trial densities are rounded to single,
+ * and each product, the sums of one block over the 2 VV10_BLK columns of the other, is added to f_rho_t and
+ * f_gamma_t in double precision. A pair of blocks with a value beyond VV10_SINGLE_MAX stays in double precision. */
+static void vv10_f_t_many_tile(VV10TrialPoints *p, double *buf, float *sbuf, double *f_rho_t, double *f_gamma_t,
                                const double *rho_t, const double *gamma_t, const double *weight,
                                int ngrids, int nt, int A, int B)
 {
@@ -1374,6 +1418,23 @@ static void vv10_f_t_many_tile(VV10TrialPoints *p, double *buf, double *f_rho_t,
         vv10_f_t_matrix(p, M, A, B);
         vv10_f_t_weighted(WA, rho_t, gamma_t, weight, A, ngrids, nt);
         vv10_f_t_weighted(WB, rho_t, gamma_t, weight, B, ngrids, nt);
+        if (sbuf != NULL) {
+                float *Ms = sbuf;
+                float *WAs = Ms + (size_t)VV10_LDM * VV10_LDM;
+                float *WBs = WAs + (size_t)VV10_LDM * nt;
+                float *Cs = WBs + (size_t)VV10_LDM * nt;
+                int beyond = vv10_to_single(Ms, M, (size_t)VV10_LDM * VV10_LDM);
+                beyond |= vv10_to_single(WAs, WA, (size_t)VV10_LDM * nt);
+                beyond |= vv10_to_single(WBs, WB, (size_t)VV10_LDM * nt);
+                if (!beyond) {
+                        vv10_f_t_sgemm(TRANS_N, ma, nt, Ms, WBs, Cs, f_rho_t + A * VV10_BLK, ngrids);
+                        vv10_f_t_sgemm(TRANS_N, ma, nt, Ms + VV10_BLK, WBs, Cs, f_gamma_t + A * VV10_BLK, ngrids);
+                        vv10_f_t_sgemm(TRANS_T, mb, nt, Ms, WAs, Cs, f_rho_t + B * VV10_BLK, ngrids);
+                        vv10_f_t_sgemm(TRANS_T, mb, nt, Ms + (size_t)VV10_BLK * VV10_LDM, WAs, Cs,
+                                       f_gamma_t + B * VV10_BLK, ngrids);
+                        return;
+                }
+        }
         dgemm_(&TRANS_N, &TRANS_N, &ma, &nt, &ldm, &D1, M, &ldm, WB, &ldm,
                &D1, f_rho_t + A * VV10_BLK, &ngrids);
         dgemm_(&TRANS_N, &TRANS_N, &ma, &nt, &ldm, &D1, M + VV10_BLK, &ldm, WB, &ldm,
@@ -1385,7 +1446,7 @@ static void vv10_f_t_many_tile(VV10TrialPoints *p, double *buf, double *f_rho_t,
 }
 
 /* the pairs within block A, as ordered pairs (the point itself included) */
-static void vv10_f_t_many_diag(VV10TrialPoints *p, double *buf, double *f_rho_t, double *f_gamma_t,
+static void vv10_f_t_many_diag(VV10TrialPoints *p, double *buf, float *sbuf, double *f_rho_t, double *f_gamma_t,
                                const double *rho_t, const double *gamma_t, const double *weight,
                                int ngrids, int nt, int A)
 {
@@ -1397,6 +1458,18 @@ static void vv10_f_t_many_diag(VV10TrialPoints *p, double *buf, double *f_rho_t,
         double *WA = M + (size_t)VV10_LDM * VV10_LDM;
         vv10_f_t_matrix(p, M, A, A);
         vv10_f_t_weighted(WA, rho_t, gamma_t, weight, A, ngrids, nt);
+        if (sbuf != NULL) {
+                float *Ms = sbuf;
+                float *WAs = Ms + (size_t)VV10_LDM * VV10_LDM;
+                float *Cs = WAs + (size_t)VV10_LDM * nt * 2;
+                int beyond = vv10_to_single(Ms, M, (size_t)VV10_LDM * VV10_LDM);
+                beyond |= vv10_to_single(WAs, WA, (size_t)VV10_LDM * nt);
+                if (!beyond) {
+                        vv10_f_t_sgemm(TRANS_N, ma, nt, Ms, WAs, Cs, f_rho_t + A * VV10_BLK, ngrids);
+                        vv10_f_t_sgemm(TRANS_N, ma, nt, Ms + VV10_BLK, WAs, Cs, f_gamma_t + A * VV10_BLK, ngrids);
+                        return;
+                }
+        }
         dgemm_(&TRANS_N, &TRANS_N, &ma, &nt, &ldm, &D1, M, &ldm, WA, &ldm,
                &D1, f_rho_t + A * VV10_BLK, &ngrids);
         dgemm_(&TRANS_N, &TRANS_N, &ma, &nt, &ldm, &D1, M + VV10_BLK, &ldm, WA, &ldm,
@@ -1411,7 +1484,7 @@ void VXC_vv10nlc_hessian_eval_f_t(double *f_rho_t, double *f_gamma_t,
                                   const double *dkappa_drho, const double *d2omega_drho2,
                                   const double *d2omega_dgamma2, const double *d2omega_drho_dgamma,
                                   const double *d2kappa_drho2, const double *rho_t, const double *gamma_t,
-                                  int ngrids, int ntrial)
+                                  int ngrids, int ntrial, int single)
 {
         if (ngrids <= 0 || ntrial <= 0) {
                 return;
@@ -1445,12 +1518,20 @@ void VXC_vv10nlc_hessian_eval_f_t(double *f_rho_t, double *f_gamma_t,
         }
         const size_t bufsize = (size_t)VV10_LDM * VV10_LDM + (size_t)VV10_LDM * nt * 2;
         double *bufs = malloc(sizeof(double) * bufsize * omp_get_max_threads());
+        // single: the products of the pair kernels with the trial densities in single precision
+        const size_t sbufsize = bufsize + (size_t)VV10_BLK * nt;
+        float *sbufs = single ? malloc(sizeof(float) * sbufsize * omp_get_max_threads()) : NULL;
         VV10_ROUND_ROBIN(nb,
-                vv10_f_t_many_diag(&p, bufs + bufsize * omp_get_thread_num(), f_rho_t, f_gamma_t,
+                vv10_f_t_many_diag(&p, bufs + bufsize * omp_get_thread_num(),
+                                   single ? sbufs + sbufsize * omp_get_thread_num() : NULL, f_rho_t, f_gamma_t,
                                    rho_t, gamma_t, grid_weight, ngrids, nt, A),
-                vv10_f_t_many_tile(&p, bufs + bufsize * omp_get_thread_num(), f_rho_t, f_gamma_t,
+                vv10_f_t_many_tile(&p, bufs + bufsize * omp_get_thread_num(),
+                                   single ? sbufs + sbufsize * omp_get_thread_num() : NULL, f_rho_t, f_gamma_t,
                                    rho_t, gamma_t, grid_weight, ngrids, nt, A, B));
         free(bufs);
+        if (sbufs != NULL) {
+                free(sbufs);
+        }
         free(p.x);
 
         // the local terms, as VXC_vv10nlc_hessian_eval_f_t_one, and the factor -1.5 of Phi
@@ -1832,11 +1913,14 @@ void VXC_vv10nlc_hessian_eval_EUW_grid_response(double* __restrict__ Egr, double
 }
 
 /* Ew[d,i] = sum_j w1[d,j] E_ij, Uw[d,i] = -sum_j w1[d,j] U_ij, Ww[d,i] = -sum_j w1[d,j] W_ij for the weight
- * derivatives w1 [nderivative,ngrids]: the three pair kernels of a block to K[3][bj][bi], then dgemm. */
+ * derivatives w1 [nderivative,ngrids]: the three pair kernels of a block to K[3][bj][bi], then dgemm. With
+ * single != 0 the products are sgemm's on the kernels (computed in double precision) and the weight derivatives
+ * of the block rounded to single precision, each added to the sums in double precision; a block with a value
+ * beyond VV10_SINGLE_MAX (vv10_to_single) stays in double precision. */
 void VXC_vv10nlc_hessian_eval_EUW_with_weight1(double* __restrict__ Ew, double* __restrict__ Uw, double* __restrict__ Ww,
                                                const double* __restrict__ grid_coord, const double* __restrict__ grid_weight1,
                                                const double* __restrict__ rho, const double* __restrict__ omega, const double* __restrict__ kappa,
-                                               const int ngrids, const int nderivative)
+                                               const int ngrids, const int nderivative, const int single)
 {
     if (ngrids <= 0 || nderivative <= 0) {
         return;
@@ -1861,6 +1945,10 @@ void VXC_vv10nlc_hessian_eval_EUW_with_weight1(double* __restrict__ Ew, double* 
     double *zi = yi + VV10_BI;
     double *omega_i = zi + VV10_BI;
     double *kappa_i = omega_i + VV10_BI;
+    // single: the kernels of a block, the weight derivatives of its j [bj,nd] and a product [bi,nd]
+    float *Ks = single ? malloc(sizeof(float) * (3 * nblk + (size_t)(VV10_BJ + VV10_BI) * nd)) : NULL;
+    float *Ws = single ? Ks + 3 * nblk : NULL;
+    float *Cs = single ? Ws + (size_t)VV10_BJ * nd : NULL;
 
 #pragma omp for schedule(dynamic, 1)
     for (int i0 = 0; i0 < ngrids; i0 += VV10_BI) {
@@ -1913,14 +2001,44 @@ void VXC_vv10nlc_hessian_eval_EUW_with_weight1(double* __restrict__ Ew, double* 
                     kW[ii] = U_ij * r_ij2;
                 }
             }
-            dgemm_(&TRANS_N, &TRANS_N, &bi, &nd, &bj, &D1 , KE, &bi, grid_weight1 + j0, &ld, &D1, Ew + i0, &ld);
-            dgemm_(&TRANS_N, &TRANS_N, &bi, &nd, &bj, &DM1, KU, &bi, grid_weight1 + j0, &ld, &D1, Uw + i0, &ld);
-            dgemm_(&TRANS_N, &TRANS_N, &bi, &nd, &bj, &DM1, KW, &bi, grid_weight1 + j0, &ld, &D1, Ww + i0, &ld);
+            int beyond = !single;
+            if (single) {
+                for (int d = 0; d < nd; d++) {
+                    beyond |= vv10_to_single(Ws + (size_t)d * bj, grid_weight1 + (size_t)d * ld + j0, bj);
+                }
+                for (int k = 0; k < 3; k++) {
+                    beyond |= vv10_to_single(Ks + k * nblk, K + k * nblk, (size_t)bi * bj);
+                }
+            }
+            if (beyond) {
+                dgemm_(&TRANS_N, &TRANS_N, &bi, &nd, &bj, &D1 , KE, &bi, grid_weight1 + j0, &ld, &D1, Ew + i0, &ld);
+                dgemm_(&TRANS_N, &TRANS_N, &bi, &nd, &bj, &DM1, KU, &bi, grid_weight1 + j0, &ld, &D1, Uw + i0, &ld);
+                dgemm_(&TRANS_N, &TRANS_N, &bi, &nd, &bj, &DM1, KW, &bi, grid_weight1 + j0, &ld, &D1, Ww + i0, &ld);
+                continue;
+            }
+            const float S1 = 1;
+            const float S0 = 0;
+            double *sums[3] = {Ew, Uw, Ww};
+            const double sign[3] = {1, -1, -1};
+            for (int k = 0; k < 3; k++) {
+                const float *Kk = Ks + k * nblk;
+                sgemm_(&TRANS_N, &TRANS_N, &bi, &nd, &bj, &S1, Kk, &bi, Ws, &bj, &S0, Cs, &bi);
+                for (int d = 0; d < nd; d++) {
+                    double *out = sums[k] + (size_t)d * ld + i0;
+                    const float *cs = Cs + (size_t)d * bi;
+                    for (int ii = 0; ii < bi; ii++) {
+                        out[ii] += sign[k] * cs[ii];
+                    }
+                }
+            }
         }
 #pragma omp atomic
         _vv10_hess_done += bi;
     }
     free(K);
+    if (Ks != NULL) {
+        free(Ks);
+    }
 }
 }
 

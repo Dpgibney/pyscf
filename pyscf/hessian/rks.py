@@ -38,6 +38,17 @@ from pyscf.grad import rks
 
 min_grid_blksize = 128*128
 NLC_REMOVE_ZERO_RHO_GRID_THRESHOLD = 1e-8
+# The pair sums of the VV10 terms that are matrix products of the pair kernels with several vectors (the
+# kernel terms of several trial densities, _VV10HessData.f_t: the CPHF response and the derivatives of the
+# Fock matrix; those of the weight derivatives, weight1_pair: the grid response) with the products in single
+# precision: the kernels are computed in double precision and rounded, and the product of each block of them
+# (256 points) is added to the sums in double precision, so the rounding errors (6e-8 of a block's product)
+# do not add up over the grid. Blocks with values beyond the range of single precision stay in double
+# precision. wB97M-V/def2-TZVPD Hessians in SMD water (grid response, 8 threads) with and without it:
+# elements within 1.6e-11 Eh/Bohr^2 and frequencies within 1.4e-7 cm^-1 (two saddle points of 9 and 11 atoms,
+# a 16-atom radical), the VV10 second derivatives of a 24-atom molecule 148 -> 106 s. The sums of one trial
+# density (f_t_one), of the energy (the UWABCE data) and of the motion of the points stay in double precision.
+VV10_SINGLE_PRECISION = getattr(__config__, 'hessian_rks_vv10_single_precision', True)
 
 libdft = lib.load_library('libdft')
 contract = numpy.einsum
@@ -1151,7 +1162,8 @@ class _VV10HessData:
 
     def weight1_pair(self, dw, keep=False):
         '''Ew, Uw, Ww [nderivative,ngrids] of the weight derivatives dw [nderivative,ngrids] of the other point
-        of each pair (VXC_vv10nlc_hessian_eval_EUW_with_weight1); keep: hand them to the next call'''
+        of each pair (VXC_vv10nlc_hessian_eval_EUW_with_weight1; the products in single precision with
+        VV10_SINGLE_PRECISION); keep: hand them to the next call'''
         euw = self.__dict__.pop('_euw_weight1', None)
         if euw is not None and euw[0].shape == dw.shape:
             return euw
@@ -1163,7 +1175,8 @@ class _VV10HessData:
                 *[x.ctypes.data_as(ctypes.c_void_p) for x in euw],
                 self.coords.ctypes.data_as(ctypes.c_void_p), dw.ctypes.data_as(ctypes.c_void_p),
                 self.rho.ctypes.data_as(ctypes.c_void_p), self.omega.ctypes.data_as(ctypes.c_void_p),
-                self.kappa.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(self.ngrids), ctypes.c_int(nd))
+                self.kappa.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(self.ngrids), ctypes.c_int(nd),
+                ctypes.c_int(bool(VV10_SINGLE_PRECISION)))
         if keep:
             self._euw_weight1 = [x.copy() for x in euw]
         return euw
@@ -1177,7 +1190,8 @@ class _VV10HessData:
     def f_t(self, rho_t, gamma_t):
         '''f_rho_t, f_gamma_t [ntrial,ngrids] of the trial densities rho_t, gamma_t [ntrial,ngrids]
         (VXC_vv10nlc_hessian_eval_f_t: each pair once, its pair kernels applied to all the densities in
-        dgemm; one density: VXC_vv10nlc_hessian_eval_f_t_one)'''
+        dgemm, or in sgemm with VV10_SINGLE_PRECISION; one density: VXC_vv10nlc_hessian_eval_f_t_one, in
+        double precision)'''
         rho_t = numpy.ascontiguousarray(rho_t, dtype=numpy.double)
         gamma_t = numpy.ascontiguousarray(gamma_t, dtype=numpy.double)
         ntrial = rho_t.shape[0]
@@ -1192,7 +1206,8 @@ class _VV10HessData:
             libdft.VXC_vv10nlc_hessian_eval_f_t(
                 f_rho_t.ctypes.data_as(ctypes.c_void_p), f_gamma_t.ctypes.data_as(ctypes.c_void_p),
                 *[x.ctypes.data_as(ctypes.c_void_p) for x in args],
-                ctypes.c_int(self.ngrids), ctypes.c_int(ntrial))
+                ctypes.c_int(self.ngrids), ctypes.c_int(ntrial),
+                ctypes.c_int(bool(VV10_SINGLE_PRECISION)))
         return f_rho_t, f_gamma_t
 
     def f_t_one(self, rho_t, gamma_t):
