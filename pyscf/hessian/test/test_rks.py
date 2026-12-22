@@ -183,6 +183,100 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(abs(d2 - d2.transpose(1,0,3,2)).max(), 0, 10)
         self.assertAlmostEqual(abs(d2.sum(axis=0)).max(), 0, 9)
 
+    def test_grid_response_kernels(self):
+        # The sums over the AOs of the grid response on a block of points: the density and its orbital response
+        # against numpy, and the motion of the points applied to the orbital response against central
+        # differences of it; for all the AOs and for a part of them, with the density matrix as its factors
+        # and as it is, for points of several owners and of none
+        from pyscf.hessian import rks as rks_hess
+        mol1 = gto.M(atom='O 0 0 0; H 0 .76 .58; H 0.1 -.8 .5; F 1.9 0.2 0.1', basis='6-31g*', charge=1,
+                     verbose=0)
+        rng = numpy.random.default_rng(3)
+        nao, natm, ng, nocc = mol1.nao, mol1.natm, 300, 7
+        coords = rng.uniform(-2.5, 4, (ng, 3))
+        R = rng.standard_normal((nao, nocc)) * .3
+        L = R * rng.uniform(.5, 2, nocc)
+        dm = L @ R.T
+        ao_atm = numpy.repeat(numpy.arange(natm), numpy.diff(mol1.aoslice_by_atom()[:,2:]).ravel())
+        D2 = rks_hess._D2
+
+        def reference(ao, X, xctype, atm):
+            ncomp = {'LDA': 1, 'GGA': 4, 'MGGA': 5}[xctype]
+            rho = numpy.zeros((ncomp, ng))
+            out = numpy.zeros((natm, 3, ncomp, ng))
+            rho[0] = numpy.einsum('mg,mg->g', ao[0], X[0])
+            for x in range(3):
+                if ncomp > 1:
+                    rho[1+x] = 2 * numpy.einsum('mg,mg->g', ao[1+x], X[0])
+                if ncomp > 4:
+                    rho[4] += .5 * numpy.einsum('mg,mg->g', ao[1+x], X[1+x])
+            for A in range(natm):
+                m = atm == A
+                for D in range(3):
+                    out[A,D,0] = -2 * numpy.einsum('mg,mg->g', ao[1+D][m], X[0][m])
+                    for x in range(3):
+                        if ncomp > 1:
+                            out[A,D,1+x] = -2 * numpy.einsum('mg,mg->g', ao[D2[D][x]][m], X[0][m])
+                            out[A,D,1+x] -= 2 * numpy.einsum('mg,mg->g', ao[1+D][m], X[1+x][m])
+                        if ncomp > 4:
+                            out[A,D,4] -= numpy.einsum('mg,mg->g', ao[D2[D][x]][m], X[1+x][m])
+            return rho, out
+
+        for idx in (numpy.arange(nao), numpy.hstack([numpy.arange(3, 9), numpy.arange(15, nao - 2)])):
+            seg = rks_hess._AtomSegments(ao_atm[idx], natm)
+            for xctype in ('LDA', 'GGA', 'MGGA'):
+                with self.subTest(naos=idx.size, xctype=xctype):
+                    ncomp = {'LDA': 1, 'GGA': 4, 'MGGA': 5}[xctype]
+                    nX = 4 if xctype == 'LDA' else 10
+                    def at(c):
+                        ao = mol1.eval_gto('GTOval_sph_deriv%d' % (2 if xctype == 'LDA' else 3), c)
+                        ao_s = rks_hess._block_aos(ao, idx)
+                        self.assertEqual(abs(ao_s - ao[:,:,idx].transpose(0,2,1)).max(), 0)
+                        X = rks_hess._ao_dm_products(ao_s, (L, R), idx, nX)
+                        ref = numpy.einsum('cgm,mn->cng', ao[:,:,idx][:nX], dm[idx[:,None],idx])
+                        self.assertAlmostEqual(abs(X - ref).max() / abs(ref).max(), 0, 13)
+                        X1 = rks_hess._ao_dm_products(ao_s, (dm, None), idx, nX)
+                        self.assertAlmostEqual(abs(X1 - ref).max() / abs(ref).max(), 0, 13)
+                        return ao_s, X
+                    ao_s, X = at(coords)
+                    rho = numpy.empty((ncomp, ng))
+                    O = numpy.empty((natm, 3, ncomp, ng))
+                    rks_hess._grid_orbital_response(ao_s, X, xctype, seg, rho, O)
+                    rho_ref, O_ref = reference(ao_s, X, xctype, ao_atm[idx])
+                    self.assertAlmostEqual(abs(rho - rho_ref).max() / abs(rho_ref).max(), 0, 13)
+                    self.assertAlmostEqual(abs(O - O_ref).max() / abs(O_ref).max(), 0, 13)
+
+                    u = rng.standard_normal((ncomp, ng))
+                    own = rng.integers(-1, 3, ng)
+                    own[own == 1] = 3
+                    atoms, owner = rks_hess._block_owners(own)
+                    self.assertEqual(list(atoms), [0, 2, 3])
+                    self.assertTrue(numpy.array_equal(owner < 0, own < 0))
+                    self.assertTrue(numpy.array_equal(atoms[owner[own >= 0]], own[own >= 0]))
+                    Q = rks_hess._grid_d2rho_dot(ao_s, X, u, owner, atoms.size, xctype, seg)
+                    h = 1e-4
+                    ref = numpy.zeros_like(Q)
+                    for d in range(3):
+                        Os = []
+                        for step in (h, -h, 2*h, -2*h):
+                            c = coords.copy()
+                            c[:,d] += step
+                            Os.append(reference(*at(c), xctype, ao_atm[idx])[1])
+                        v = numpy.einsum('BDkg,kg->BDg', (8*(Os[0] - Os[1]) - (Os[2] - Os[3])) / (12*h), u)
+                        for k, G in enumerate(atoms):
+                            ref[k,:,:,d] = v[:,:,own == G].sum(axis=-1)
+                    self.assertAlmostEqual(abs(Q - ref).max() / abs(ref).max(), 0, 8)
+
+        mo = rng.standard_normal((nao, nao))
+        occ = numpy.zeros(nao)
+        occ[:5] = 2
+        dm = 2 * mo[:,:5] @ mo[:,:5].T
+        f = rks_hess._density_factors(mo, occ)
+        self.assertAlmostEqual(abs(f[0] @ f[1].T - dm).max(), 0, 12)
+        self.assertTrue(rks_hess._density_factors(mo, occ, dm)[1] is not None)
+        f = rks_hess._density_factors(mo, occ, .5 * dm)
+        self.assertTrue(f[1] is None and abs(f[0] - .5 * dm).max() == 0)
+
     def test_cphf_xc_lowrank(self):
         # The CPHF operator with the XC response from the factors of the dms
         # (vind_mo of the response function, either path) against the one from

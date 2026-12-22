@@ -1500,15 +1500,17 @@ def _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory):
         vv._f_t_dA = (f_rho_A, f_gamma_A)
     f_rho_A = f_gamma_A = d2e_k = None
     if grid_response:
-        d2e += _vv10_grid_response_terms(mf, mol, grids, vv, dm0, drho_dA, dgamma_dA, wv[0], max_memory)
+        factors = (numpy.asarray(2 * mocc, order='C'), numpy.asarray(mocc, order='C'))
+        d2e += _vv10_grid_response_terms(mf, mol, grids, vv, factors, drho_dA, dgamma_dA, wv[0], max_memory)
     return d2e
 
-def _vv10_grid_response_terms(mf, mol, grids, vv, dm0, drho_dA, dgamma_dA, u, max_memory):
+def _vv10_grid_response_terms(mf, mol, grids, vv, factors, drho_dA, dgamma_dA, u, max_memory):
     '''The terms of the VV10 energy's second derivative that the Becke weights and the motion of the points add
     to those of _get_enlc_deriv2 with the full density responses drho_dA, dgamma_dA [natm*3,ngrids of the
     mask] (the orbital response and the motion of the points): Liang, Feng, Liu, Head-Gordon, JCP 158, 204109
     (2023), Eqs. 32-37, as gpu4pyscf's _get_enlc_deriv2 with grid_response. u [4,ngrids_full]: the weighted
-    ground-state potential (f_rho, 2 f_gamma nabla rho).'''
+    ground-state potential (f_rho, 2 f_gamma nabla rho); factors: the density matrix as L R^T
+    (_density_factors).'''
     natm = mol.natm
     nao = mol.nao
     ng = vv.ngrids
@@ -1548,7 +1550,7 @@ def _vv10_grid_response_terms(mf, mol, grids, vv, dm0, drho_dA, dgamma_dA, u, ma
     ao_atm = numpy.empty(nao, dtype=int)
     for ia, (p0, p1) in enumerate(mol.aoslice_by_atom()[:,2:]):
         ao_atm[p0:p1] = ia
-    block_memory = _xc_block_memory(mf, max_memory, 3, 36*nao + natm*9)
+    block_memory = _xc_block_memory(mf, max_memory, 3, 36*nao + 10*factors[0].shape[1] + natm*9)
     p1 = 0
     prog = logger.Progress(mf, 'VV10 second derivatives, motion of the grid points', grids.weights.size)
     for ao, mask, weight, coords in prog.blocks(ni.block_loop(mol, grids, nao, 3, block_memory)):
@@ -1557,16 +1559,17 @@ def _vv10_grid_response_terms(mf, mol, grids, vv, dm0, drho_dA, dgamma_dA, u, ma
         own = grids.atm_idx[p0:p1]
         if idx.size == 0 or not numpy.any(u[0,p0:p1]):
             continue
-        ao_s = ao[:,:,idx]
+        ao_s = _block_aos(ao, idx)
         seg = _AtomSegments(ao_atm[idx], natm)
-        dm_s = numpy.asarray(dm0[idx[:,None],idx], order='C')
-        X = numpy.array([lib.dot(ao_s[c], dm_s) for c in range(10)])
-        for G in numpy.unique(own[own >= 0]):
-            sel = own == G
-            S = _grid_d2rho_dot(ao_s[:,sel], X[:,sel], u[:,p0:p1][:,sel], 'GGA', seg)
+        X = _ao_dm_products(ao_s, factors, idx, 10)
+        atoms, owner = _block_owners(own)
+        Q = _grid_d2rho_dot(ao_s, X, u[:,p0:p1], owner, atoms.size, 'GGA', seg)
+        for k, G in enumerate(atoms):
+            S = Q[k]
             d2e[G] += S.transpose(0,2,1)
             d2e[:,G] += S
             d2e[G,G] -= S.sum(axis=0).T
+        X = Q = ao_s = None
     return d2e
 
 def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
@@ -2246,11 +2249,13 @@ def _nonzero_aos(mol, mask, nao):
     return numpy.hstack([numpy.arange(ao_loc[i], ao_loc[i+1]) for i in shls])
 
 class _AtomSegments:
-    '''Sums over the AOs of each atom, for AOs idx sorted by atom'''
+    '''Sums over the AOs of each atom, for AOs idx sorted by atom: one run of AOs per atom (atoms: the atom
+    of each run, loc: the first AO of each run and their number)'''
     def __init__(self, ao_atm, natm):
         self.natm = natm
         self.starts = numpy.hstack(([0], numpy.nonzero(numpy.diff(ao_atm))[0] + 1))
         self.atoms = ao_atm[self.starts]
+        self.loc = numpy.asarray(numpy.append(self.starts, len(ao_atm)), dtype=numpy.int32)
 
     def rows(self, x):
         '''(ng, nao) -> (natm, ng)'''
@@ -2264,36 +2269,103 @@ class _AtomSegments:
         out[self.atoms] = numpy.add.reduceat(x, self.starts)
         return out
 
-def _orbital_response_rho(ao, X, xctype, seg):
-    '''drho/dR [natm,3,ncomp,ng] of the AO derivatives (the atoms' AOs move) for X[c] = ao[c] dm'''
-    ncomp = {'LDA': 1, 'GGA': 4, 'MGGA': 5}[xctype]
-    ng = ao.shape[1]
-    out = numpy.empty((seg.natm,3,ncomp,ng))
-    for D in range(3):
-        out[:,D,0] = seg.rows(ao[1+D] * X[0]) * -2
-        if ncomp > 1:
-            for x in range(3):
-                out[:,D,1+x] = seg.rows(ao[_D2[D][x]] * X[0] + ao[1+D] * X[1+x]) * -2
-        if xctype == 'MGGA':
-            out[:,D,4] = -seg.rows(sum(ao[_D2[D][x]] * X[1+x] for x in range(3)))
+def _block_aos(ao, idx):
+    '''The AO values ao [ncomp,ng,nao] of a block as [ncomp,nao of idx,ng], the layout eval_gto writes them
+    in (the points of an AO contiguous, as the kernels of the grid response read them): without a copy where
+    idx (sorted) keeps every AO, else the AOs idx (VXCgrid_take_ao, in parallel)'''
+    ao = numpy.asarray(ao.transpose(0,2,1), order='C')
+    ncomp, nao, ng = ao.shape
+    if idx.size == nao:
+        return ao
+    idx = numpy.asarray(idx, dtype=numpy.int32)
+    out = numpy.empty((ncomp, idx.size, ng))
+    libdft.VXCgrid_take_ao(
+        out.ctypes.data_as(ctypes.c_void_p), ao.ctypes.data_as(ctypes.c_void_p),
+        idx.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(ncomp), ctypes.c_int(nao),
+        ctypes.c_int(idx.size), ctypes.c_int(ng))
     return out
 
-def _grid_d2rho_dot(ao, X, u, xctype, seg):
-    '''Q[B,D,d] = sum_g sum_k u[k,g] d/dr_d (drho_k/dR_B,D)(g): the potential u times the motion of the points
-    (d) applied to the orbital response of atom B (D), for X[c] = ao[c] dm on the points of ao
-    (VXCgrid_d2rho_dot)'''
-    ao = numpy.asarray(ao, dtype=numpy.double, order='C')
-    X = numpy.asarray(X, dtype=numpy.double, order='C')
+def _density_factors(mo_coeff, mo_occ, dm=None):
+    '''The density matrix of the occupied orbitals as L R^T, L and R [nao,nocc]: the orbitals times their
+    occupations, and the orbitals. With dm, the density matrix they have to give: (dm, None) if they do not
+    (then the products with the density matrix take dm itself, _ao_dm_products).'''
+    occ = mo_occ > 0
+    R = numpy.asarray(mo_coeff[:,occ], order='C')
+    L = numpy.asarray(R * mo_occ[occ], order='C')
+    if dm is not None:
+        dm = numpy.asarray(dm)
+        if (dm.shape != (R.shape[0],)*2 or
+                abs(lib.dot(L, R.T) - dm).max() > 1e-10 * max(1, abs(dm).max())):
+            return numpy.asarray(dm, order='C'), None
+    return L, R
+
+def _ao_dm_products(ao, factors, idx, nX):
+    '''X[c] = dm ao[c] [nX,nao of idx,ng] (the transposes of ao[c] dm on the points) for the first nX
+    components of the AO values ao [ncomp,nao of idx,ng] of the AOs idx (_block_aos): with the density matrix
+    as L R^T (factors, see _density_factors), R (L^T ao[c]), 2 nocc/nao of the work of the product with the
+    density matrix'''
+    L, R = factors
+    n, ng = ao.shape[1:]
+    X = numpy.empty((nX,n,ng))
+    if R is None:
+        dm = numpy.asarray(L[idx[:,None],idx].T, order='C')
+        for c in range(nX):
+            lib.dot(dm, ao[c], c=X[c])
+        return X
+    if n != L.shape[0]:
+        L, R = L[idx], R[idx]
+    for c in range(nX):
+        lib.dot(R, lib.dot(L.T, ao[c]), c=X[c])
+    return X
+
+def _grid_orbital_response(ao, X, xctype, seg, rho, out):
+    '''The density rho [ncomp,ng] and drho/dR, out [natm,3,ncomp,ng], of the AO derivatives (the atoms' AOs
+    move) for X[c] = dm ao[c] on the points of ao [ncomp,nao,ng] (VXCgrid_orbital_response, over the points
+    in parallel); both are written to'''
+    nao, ng = ao.shape[1:]
+    atoms = numpy.asarray(seg.atoms, dtype=numpy.int32)
+    assert ao.flags.c_contiguous and X.flags.c_contiguous and X.shape[1:] == (nao, ng)
+    assert rho.flags.c_contiguous and out.flags.c_contiguous
+    libdft.VXCgrid_orbital_response(
+        out.ctypes.data_as(ctypes.c_void_p), rho.ctypes.data_as(ctypes.c_void_p),
+        ao.ctypes.data_as(ctypes.c_void_p), X.ctypes.data_as(ctypes.c_void_p),
+        seg.loc.ctypes.data_as(ctypes.c_void_p), atoms.ctypes.data_as(ctypes.c_void_p),
+        ctypes.c_int(atoms.size), ctypes.c_int(seg.natm),
+        ctypes.c_int({'LDA': 0, 'GGA': 1, 'MGGA': 2}[xctype]), ctypes.c_int(ng), ctypes.c_int(nao))
+    return rho, out
+
+def _grid_d2rho_dot(ao, X, u, owner, nown, xctype, seg):
+    '''Q[k,B,D,d] = sum_{g of owner k} sum_c u[c,g] d/dr_d (drho_c/dR_B,D)(g), [nown,natm,3,3]: the potential
+    u [ncomp,ng] times the motion of the points (d) applied to the orbital response of atom B (D), for
+    X[c] = dm ao[c] on the points of ao [ncomp,nao,ng], summed over the points of each owner (owner [ng]:
+    0..nown-1, or -1 for the points to skip) in one pass (VXCgrid_d2rho_dot_owner)'''
+    nao, ng = ao.shape[1:]
     u = numpy.asarray(u, dtype=numpy.double, order='C')
-    ng, nao = ao.shape[1:]
-    q = numpy.zeros((nao,3,3))
-    libdft.VXCgrid_d2rho_dot(
+    owner = numpy.asarray(owner, dtype=numpy.int32)
+    nseg = seg.atoms.size
+    assert ao.flags.c_contiguous and X.flags.c_contiguous and X.shape[1:] == (nao, ng)
+    q = numpy.zeros((nown,nseg,3,3))
+    libdft.VXCgrid_d2rho_dot_owner(
         q.ctypes.data_as(ctypes.c_void_p), ao.ctypes.data_as(ctypes.c_void_p),
         X.ctypes.data_as(ctypes.c_void_p), u.ctypes.data_as(ctypes.c_void_p),
+        owner.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(nown),
+        seg.loc.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(nseg),
         ctypes.c_int({'LDA': 0, 'GGA': 1, 'MGGA': 2}[xctype]), ctypes.c_int(ng), ctypes.c_int(nao))
-    Q = numpy.zeros((seg.natm,3,3))
-    Q[seg.atoms] = -numpy.add.reduceat(q, seg.starts, axis=0)
+    Q = numpy.zeros((nown,seg.natm,3,3))
+    Q[:,seg.atoms] = -q
     return Q
+
+def _block_owners(own):
+    '''The atoms that own points of a block (own [ng]: the atom of each point, -1 for none), and for each
+    point the position of its atom among them (-1 for none)'''
+    atoms = numpy.unique(own[own >= 0])
+    pos = numpy.full(own.size, -1, dtype=numpy.int32)
+    if atoms.size:
+        k = numpy.searchsorted(atoms, own)
+        k[k == atoms.size] = 0
+        found = atoms[k] == own
+        pos[found] = k[found]
+    return atoms, pos
 
 def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory, dms=None):
     '''The grid response of the XC energy's second derivative at fixed orbitals, [natm,natm,3,3], for RKS (the
@@ -2318,11 +2390,12 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory, dms=Non
     if xctype not in ('LDA', 'GGA', 'MGGA'):
         return de2
     if dms is None:
-        dms = mf.make_rdm1(mo_coeff, mo_occ)[None]
+        factors = [_density_factors(mo_coeff, mo_occ)]
         spin = 0
     else:
+        factors = [_density_factors(mo_coeff[s], mo_occ[s], dms[s]) for s in range(len(dms))]
         spin = 1
-    nspin = len(dms)
+    nspin = len(factors)
     ncomp = {'LDA': 1, 'GGA': 4, 'MGGA': 5}[xctype]
     ao_deriv = 2 if xctype == 'LDA' else 3
     nX = 4 if xctype == 'LDA' else 10
@@ -2331,8 +2404,11 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory, dms=Non
     for ia, (p0, p1) in enumerate(mol.aoslice_by_atom()[:,2:]):
         ao_atm[p0:p1] = ia
     comp = (ao_deriv+1)*(ao_deriv+2)*(ao_deriv+3)//6
-    max_memory = _xc_block_memory(mf, max_memory, ao_deriv, (comp + nX*nspin + 6) * nao
-                                  + natm*3*(ncomp*nspin*2 + 4))
+    # of a block: the AO values of its AOs, X of each spin and the AO values times L of one, and the
+    # responses of each atom
+    nocc = max(L.shape[1] for L, R in factors)
+    max_memory = _xc_block_memory(mf, max_memory, ao_deriv, (comp + nX*nspin + 6) * nao + nX*nocc
+                                  + natm*3*(ncomp*(nspin*2 + 1) + 4))
     p1 = 0
     prog = logger.Progress(hessobj, 'XC second derivatives, grid response', grids.weights.size)
     for ao, mask, weight, coords \
@@ -2342,22 +2418,14 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory, dms=Non
         if idx.size == 0:
             continue
         ng = weight.size
-        ao_s = ao[:,:,idx]
+        ao_s = _block_aos(ao, idx)
         seg = _AtomSegments(ao_atm[idx], natm)
-        X = []
+        X = [_ao_dm_products(ao_s, f, idx, nX) for f in factors]
+        # the density, and the orbital response
         rho = numpy.empty((nspin,ncomp,ng))
-        for s, dm in enumerate(dms):
-            dm_s = numpy.asarray(dm[idx[:,None],idx], order='C')
-            Xs = numpy.empty((nX,ng,idx.size))
-            for c in range(nX):
-                Xs[c] = lib.dot(ao_s[c], dm_s)
-            rho[s,0] = numpy.einsum('gm,gm->g', ao_s[0], Xs[0])
-            if ncomp > 1:
-                for x in range(3):
-                    rho[s,1+x] = numpy.einsum('gm,gm->g', ao_s[1+x], Xs[0]) * 2
-            if xctype == 'MGGA':
-                rho[s,4] = sum(numpy.einsum('gm,gm->g', ao_s[1+x], Xs[1+x]) for x in range(3)) * .5
-            X.append(Xs)
+        O = numpy.empty((nspin,natm,3,ncomp,ng))
+        for s in range(nspin):
+            _grid_orbital_response(ao_s, X[s], xctype, seg, rho[s], O[s])
         rho_in = rho[0] if spin == 0 else rho
         if xctype == 'LDA':
             rho_in = rho_in[...,0,:]
@@ -2370,11 +2438,10 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory, dms=Non
         dw, d2w = _becke_weight_derivs(mol, grids, p0, p1, eps, True, table)
         de2 += d2w
 
-        # the orbital response and the motion of the points
-        O = numpy.array([_orbital_response_rho(ao_s, X[s], xctype, seg) for s in range(nspin)])
+        # the motion of the points
         T = -O.sum(axis=1)
-        own = grids.atm_idx[p0:p1]
-        owners = [(G, own == G) for G in numpy.unique(own[own >= 0])]
+        atoms, owner = _block_owners(grids.atm_idx[p0:p1])
+        owners = [(G, owner == k) for k, G in enumerate(atoms)]
 
         # dw x vxc drho + transpose
         F = numpy.einsum('sBDkg,skg->BDg', O, vxc)
@@ -2389,15 +2456,21 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory, dms=Non
         # w vxc: the motion of the points of G applied to the orbital response of B
         u = vxc * weight
         Y = numpy.einsum('tdkg,tkslg->sdlg', T, fxc * weight)
-        for G, sel in owners:
-            S = numpy.einsum('sdlg,sBDlg->BDd', Y[:,:,:,sel], O[:,:,:,:,sel])
-            ao_g = ao_s[:,sel]
-            for s in range(nspin):
-                S += _grid_d2rho_dot(ao_g, X[s][:,sel], u[s][:,sel], xctype, seg)
-            de2[G] += S.transpose(0,2,1)
-            de2[:,G] += S
-            de2[G,G] -= S.sum(axis=0).T
-        O = T = Y = X = None
+        nown = atoms.size
+        S = numpy.zeros((nown,natm,3,3))
+        for s in range(nspin):
+            S += _grid_d2rho_dot(ao_s, X[s], u[s], owner, nown, xctype, seg)
+            # sum_{g of G} Y[s,d,l,g] O[s,B,D,l,g] for all owners G: Y on the points of each, times O
+            Yk = numpy.zeros((nown,3,ncomp,ng))
+            for k, (G, sel) in enumerate(owners):
+                Yk[k][:,:,sel] = Y[s][:,:,sel]
+            S += lib.dot(Yk.reshape(nown*3,ncomp*ng),
+                         O[s].reshape(natm*3,ncomp*ng).T).reshape(nown,3,natm,3).transpose(0,2,3,1)
+        for k, G in enumerate(atoms):
+            de2[G] += S[k].transpose(0,2,1)
+            de2[:,G] += S[k]
+            de2[G,G] -= S[k].sum(axis=0).T
+        O = T = Y = Yk = X = S = ao_s = None
     return de2
 
 def _grid_response_wv_(wv, vxc, own, dw, fac):

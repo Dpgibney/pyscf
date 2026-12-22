@@ -15,11 +15,13 @@
 add_library(dft SHARED
   CxLebedevGrid.c grid_basis.c nr_numint.c r_numint.c
   numint_uniform_grid.c xc_deriv.c nr_numint_sparse.c nr_numint_fused.c
+  nr_numint_grid_response.c
   multigrid.c grid_common.c grid_collocate.c grid_integrate.c
 )
 add_dependencies(dft cgto cvhf np_helper pbc)
 if(NUMINT_KERNEL_FLAGS)
   set_source_files_properties(nr_numint.c nr_numint_sparse.c nr_numint_fused.c
+    nr_numint_grid_response.c
     PROPERTIES COMPILE_OPTIONS "${NUMINT_KERNEL_FLAGS}")
 endif()
 
