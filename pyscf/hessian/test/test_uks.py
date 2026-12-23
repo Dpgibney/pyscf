@@ -377,6 +377,51 @@ class KnownValues(unittest.TestCase):
             hs.append(hobj.kernel())
         self.assertAlmostEqual(abs(hs[0] - hs[1]).max(), 0, 6)
 
+    def test_cphf_two_level(self):
+        # Two-level CPHF for unrestricted orbitals (see test_rks.py): the plain solver's Hessian
+        # where both are converged, and at the default tolerance the converged one to second
+        # order in the residuals, with the term that hess_elec adds for it
+        # (hessian.rhf._second_order_term); with a solvent and the seminumerical response too
+        from unittest import mock
+        from pyscf.scf import ucphf
+        from pyscf.hessian import rhf as rhf_hess
+        mol1 = gto.M(atom='O 0 0 0.12; H 0 0.76 -0.47; H 0.1 -0.76 -0.47', basis='def2-svp',
+                     charge=1, spin=1, verbose=0)
+        mf1 = dft.UKS(mol1, xc='wb97x-v')
+        mf1.grids.level = 1
+        mf1.nlcgrids.level = 1
+        mf1.conv_tol = 1e-11
+        mf1.kernel()
+        def hess(mf=mf1, **kwargs):
+            hobj = mf.Hessian()
+            hobj.set(**kwargs)
+            return hobj.kernel()
+        ref = hess(cphf_two_level=False, cphf_residual_tol=1e-9)
+        solve_two_level = ucphf.solve_two_level
+        with mock.patch.object(ucphf, 'solve_two_level', side_effect=solve_two_level) as counted:
+            self.assertAlmostEqual(abs(hess(cphf_residual_tol=1e-9) - ref).max(), 0, 9)
+            h = hess()
+            self.assertEqual(counted.call_count, 2)
+        self.assertLess(abs(h - ref).max(), 2e-7)       # 1.2e-8
+        with mock.patch.object(rhf_hess, '_second_order_term',
+                               lambda kept, natm, factor: numpy.zeros((natm,natm,3,3))):
+            self.assertGreater(abs(hess() - ref).max(), 5e-7)       # 1.8e-6
+        with mock.patch.object(ucphf, 'solve_two_level', side_effect=AssertionError):
+            hess(cphf_two_level=False)
+
+        mf2 = dft.UKS(mol1, xc='wb97x-v').PCM()
+        mf2.grids.level = 1
+        mf2.nlcgrids.level = 1
+        mf2.conv_tol = 1e-11
+        mf2.kernel()
+        mf2.set_second_nlcgrids(1)
+        kwargs = dict(sgx_response=True, sgx_response_auxbasis='aug_etb')
+        ref = hess(mf2, cphf_two_level=False, cphf_residual_tol=1e-9, **kwargs)
+        with mock.patch.object(ucphf, 'solve_two_level', side_effect=solve_two_level) as counted:
+            self.assertAlmostEqual(abs(hess(mf2, cphf_residual_tol=1e-9, **kwargs) - ref).max(), 0, 9)
+            self.assertLess(abs(hess(mf2, **kwargs) - ref).max(), 2e-7)     # 9e-9
+            self.assertEqual(counted.call_count, 2)
+
     def test_residual_solver_sgx_response(self):
         # ucphf.solve_residual against itself converged, and the seminumerical
         # K of the response on a fine grid against the exact one

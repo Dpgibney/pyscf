@@ -411,6 +411,86 @@ class KnownValues(unittest.TestCase):
                     v = rhf_hess.gen_vind(mf, mo, occ)(mo1)
                 self.assertAlmostEqual(abs(v - ref).max() / abs(ref).max(), 0, 13)
 
+    def test_cphf_two_level(self):
+        # Two-level CPHF (cphf_two_level, on by default): the trial vectors take the VV10 response
+        # on coarse grids, and the solution takes it once on the grids of the model. The Hessian
+        # is the plain solver's where both are converged, and at the default tolerance as close
+        # to it as the plain solver's.
+        from unittest import mock
+        from pyscf.scf import cphf
+        from pyscf.hessian import rhf as rhf_hess
+        mol1 = gto.M(atom='O 0 0 0.12; H 0 0.76 -0.47; H 0.1 -0.76 -0.47', basis='def2-svp', verbose=0)
+        mf1 = dft.RKS(mol1, xc='wb97x-v')
+        mf1.grids.level = 1
+        mf1.nlcgrids.level = 1
+        mf1.conv_tol = 1e-11
+        mf1.kernel()
+        def hess(mf=mf1, **kwargs):
+            hobj = mf.Hessian()
+            hobj.set(**kwargs)
+            return hobj.kernel()
+        self.assertTrue(mf1.Hessian().cphf_two_level)
+        self.assertEqual(mf1.Hessian().cphf_two_level_nlcgrids_level, 0)
+        ref = hess(cphf_two_level=False, cphf_residual_tol=1e-9)
+        # the response function of the model itself: only where the solution of the cheap one
+        # is short of the tolerance
+        own = []
+        call = rhf_hess._LazyVind.__call__
+        def counted(self, mo1):
+            own.append(len(mo1))
+            return call(self, mo1)
+        with mock.patch.object(rhf_hess._LazyVind, '__call__', counted):
+            self.assertAlmostEqual(abs(hess(cphf_residual_tol=1e-9) - ref).max(), 0, 9)
+            self.assertTrue(own)
+            del own[:]
+            h = hess()
+            self.assertFalse(own)
+        self.assertLess(abs(h - ref).max(), 1e-7)       # 2.1e-8, the plain solver's the same
+        self.assertLess(abs(hess(cphf_two_level=False) - ref).max(), 1e-7)
+
+        # the orbitals of solve_mo1 given to hess_elec: with what solve_mo1 keeps for them
+        hobj = mf1.Hessian()
+        mo_energy, mo_coeff, mo_occ = mf1.mo_energy, mf1.mo_coeff, mf1.mo_occ
+        h1ao = hobj.make_h1(mo_coeff, mo_occ)
+        mo1, mo_e1 = hobj.solve_mo1(mo_energy, mo_coeff, mo_occ, h1ao)
+        for _ in range(2):
+            e2 = hobj.hess_elec(mo_energy, mo_coeff, mo_occ, mo1=mo1, mo_e1=mo_e1, h1ao=h1ao)
+            self.assertAlmostEqual(abs(e2 + hobj.hess_nuc() - h).max(), 0, 9)
+        # other arrays of the same values: without it
+        e2 = hobj.hess_elec(mo_energy, mo_coeff, mo_occ, mo1=[x.copy() for x in mo1], mo_e1=mo_e1,
+                            h1ao=h1ao)
+        self.assertGreater(abs(e2 + hobj.hess_nuc() - h).max(), 1e-8)     # 2e-7
+        self.assertAlmostEqual(abs(e2 + hobj.hess_nuc() - h).max(), 0, 5)
+
+        # the plain solver: when switched off, without a level, for grids that are not coarser
+        # than those of the response, and without a VV10 term
+        with mock.patch.object(cphf, 'solve_two_level', side_effect=AssertionError):
+            hess(cphf_two_level=False)
+            hess(cphf_two_level_nlcgrids_level=None)
+            mf2 = mf1.copy()
+            mf2.set_second_nlcgrids(0)
+            hess(mf2)
+            hess(dft.RKS(mol1, xc='pbe').run())
+        solve_two_level = cphf.solve_two_level
+        with mock.patch.object(cphf, 'solve_two_level', side_effect=solve_two_level) as counted:
+            hess()
+            self.assertEqual(counted.call_count, 1)
+            self.assertAlmostEqual(counted.call_args.kwargs['cheap_tol'], .9e-4, 12)
+            # the cheap model's equations are not solved further than the two responses
+            # differ: a tighter tolerance is left to the model's own cycles
+            h6 = hess(cphf_residual_tol=1e-6)
+            self.assertAlmostEqual(counted.call_args.kwargs['cheap_tol'], .9e-4, 12)
+            self.assertLess(abs(h6 - ref).max(), 1e-9)
+            hess(cphf_residual_tol=1e-3)
+            self.assertAlmostEqual(counted.call_args.kwargs['cheap_tol'], .9e-3, 12)
+            self.assertEqual(counted.call_count, 3)
+            # coarse grids of the user's
+            coarse = dft.gen_grid.Grids(mol1)
+            coarse.atom_grid = (15, 86)
+            h = hess(cphf_two_level_nlcgrids_level=coarse)
+            self.assertEqual(counted.call_count, 4)
+        self.assertLess(abs(h - ref).max(), 1e-7)
+
     def test_rks_hess_atmlst(self):
         mf = dft.RKS(mol)
         mf.xc = 'pbe0'

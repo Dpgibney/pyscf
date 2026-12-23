@@ -71,6 +71,8 @@ def hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
             mo1, mo_e1 = hessobj.solve_mo1(mo_energy, mo_coeff, mo_occ, h1ao,
                                            None, atmlst, max_memory, log, h1occ=h1occ)
         t1 = log.timer_debug1('solving MO1', *t1)
+    # as hessian.rhf.hess_elec: the terms of these orbitals to second order in the residuals
+    de2_second_order = rhf_hess._take_second_order(hessobj, mo1)
 
     h1aoa, h1aob = h1ao
     h1occa, h1occb = (None, None) if h1occ is None else h1occ
@@ -88,6 +90,8 @@ def hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
     de2_mo1 += rhf_hess._hess_elec_mo1(mol, atmlst, h1aob, mo1b, mo_e1b, moccb, mo_eb, s1a,
                                        max_memory, h1occ=h1occb)
     de2_mo1 *= 2
+    if de2_second_order is not None:
+        de2_mo1 += de2_second_order
     for i0 in range(len(atmlst)):
         de2[i0,:i0+1] += de2_mo1[i0,:i0+1]
         for j0 in range(i0):
@@ -201,10 +205,11 @@ def make_h1(hessobj, mo_coeff, mo_occ, chkfile=None, atmlst=None, verbose=None):
 def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
               fx=None, atmlst=None, max_memory=4000, verbose=None,
               max_cycle=50, level_shift=0, residual_tol=None, scale_trials=False,
-              h1occ=None):
+              h1occ=None, two_level=None, second_order=None):
     '''As hessian.rhf.solve_mo1 for the orbitals of each spin. h1occ = (h1occa, h1occb): a part of
     H1 of each spin as its products with the occupied orbitals, [natm,3,nao,nocc_s], added to those
-    of h1ao.'''
+    of h1ao. two_level and second_order as there (ucphf.solve_two_level); the terms of two
+    perturbations are off by 2 (x_A - x0_A) r_B at first order, the vectors those of both spins.'''
     mol = mf.mol
     log = logger.new_logger(mf, verbose)
     if atmlst is None: atmlst = range(mol.natm)
@@ -231,6 +236,7 @@ def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
     e1sa = [None] * mol.natm
     e1sb = [None] * mol.natm
     aoslices = mol.aoslice_by_atom()
+    kept = [] if second_order is not None and residual_tol is not None else None
     for ia0, ia1 in lib.prange(0, len(atmlst), blksize):
         s1voa = []
         s1vob = []
@@ -257,11 +263,17 @@ def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
             mo1, e1 = ucphf.solve(fx, mo_energy, mo_occ, h1vo, s1vo,
                                   max_cycle=max_cycle, level_shift=level_shift, tol=tol,
                                   verbose=log)
-        else:
+        elif two_level is None:
             mo1, e1 = ucphf.solve_residual(fx, mo_energy, mo_occ, h1vo, s1vo,
                                            max_cycle=max_cycle, tol=residual_tol,
                                            verbose=log, level_shift=level_shift,
-                                           scale_trials=scale_trials)
+                                           scale_trials=scale_trials, second_order=kept)
+        else:
+            mo1, e1 = ucphf.solve_two_level(fx, two_level[0], two_level[1], mo_energy, mo_occ,
+                                            h1vo, s1vo, max_cycle=max_cycle, tol=residual_tol,
+                                            verbose=log, level_shift=level_shift,
+                                            scale_trials=scale_trials, second_order=kept,
+                                            cheap_tol=rhf_hess._two_level_cheap_tol(residual_tol))
         mo1a = numpy.einsum('pq,xqi->xpi', mo_coeff[0], mo1[0]).reshape(-1,3,nao,nocca)
         mo1b = numpy.einsum('pq,xqi->xpi', mo_coeff[1], mo1[1]).reshape(-1,3,nao,noccb)
         e1a = e1[0].reshape(-1,3,nocca,nocca)
@@ -275,6 +287,8 @@ def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
             e1sb[ia] = e1b[k].reshape(3,noccb,noccb)
         mo1 = e1 = mo1a = mo1b = e1a = e1b = None
 
+    if kept:
+        second_order['de2'] = rhf_hess._second_order_term(kept, len(atmlst), 2.)
     return (mo1sa,mo1sb), (e1sa,e1sb)
 
 def gen_vind(mf, mo_coeff, mo_occ):
@@ -405,15 +419,16 @@ class Hessian(rhf_hess.HessianBase):
         residual_tol = rhf_hess._cphf_residual_tol(self)
         scale_trials = (fx is None and not self.sgx_response
                         and not getattr(self.base, 'with_df', None))
-        if self.sgx_response:
-            if fx is None:
-                fx = gen_vind(rhf_hess._sgx_response_scf(self.base, self.sgx_response_level,
-                                                         self.sgx_response_auxbasis),
-                              mo_coeff, mo_occ)
-        return solve_mo1(self.base, mo_energy, mo_coeff, mo_occ, h1ao,
-                         fx, atmlst, max_memory, verbose,
-                         max_cycle=self.max_cycle, level_shift=self.level_shift,
-                         residual_tol=residual_tol, scale_trials=scale_trials, h1occ=h1occ)
+        fx, two_level = rhf_hess._cphf_response(self, gen_vind, fx, mo_coeff, mo_occ,
+                                                residual_tol, verbose)
+        second_order = {}
+        out = solve_mo1(self.base, mo_energy, mo_coeff, mo_occ, h1ao,
+                        fx, atmlst, max_memory, verbose,
+                        max_cycle=self.max_cycle, level_shift=self.level_shift,
+                        residual_tol=residual_tol, scale_trials=scale_trials, h1occ=h1occ,
+                        two_level=two_level, second_order=second_order)
+        rhf_hess._keep_second_order(self, out[0], second_order.get('de2'))
+        return out
 
 from pyscf import scf
 scf.uhf.UHF.Hessian = lib.class_as_method(Hessian)

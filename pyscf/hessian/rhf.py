@@ -21,6 +21,7 @@ Non-relativistic RHF analytical Hessian
 '''
 
 import contextlib
+import weakref
 from functools import reduce
 import ctypes
 
@@ -119,11 +120,16 @@ def hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
             mo1, mo_e1 = hessobj.solve_mo1(mo_energy, mo_coeff, mo_occ, h1ao,
                                            None, atmlst, max_memory, log, h1occ=h1occ)
         t1 = log.timer_debug1('solving MO1', *t1)
+    # what takes the terms of these orbitals to second order in the residuals of the CPHF
+    # equations, where the solve_mo1 of hessobj made them
+    de2_second_order = _take_second_order(hessobj, mo1)
 
     mocc = mo_coeff[:,mo_occ>0]
     # *2 for double occupancy, *2 for +c.c.
     de2_mo1 = _hess_elec_mo1(mol, atmlst, h1ao, mo1, mo_e1, mocc,
                              mo_energy[mo_occ>0], max_memory=max_memory, h1occ=h1occ) * 4
+    if de2_second_order is not None:
+        de2_mo1 += de2_second_order
     for i0 in range(len(atmlst)):
         de2[i0,:i0+1] += de2_mo1[i0,:i0+1]
         for j0 in range(i0):
@@ -630,7 +636,7 @@ def _get_jk(mol, intor, comp, aosym, script_dms,
 def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
               fx=None, atmlst=None, max_memory=4000, verbose=None,
               max_cycle=50, level_shift=0, residual_tol=None, scale_trials=False,
-              h1occ=None):
+              h1occ=None, two_level=None, second_order=None):
     '''Solve the first order equation
 
     Kwargs:
@@ -646,6 +652,23 @@ def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
         h1occ : array [natm,3,nao,nocc]
             A part of H1 as its products with the occupied orbitals, added to
             those of h1ao
+        two_level : (function, function)
+            (fx_cheap, fx_diff), with residual_tol: the induced potential of a
+            cheaper model and what fx adds to it. The equations of the cheap
+            model are solved first and fx_diff is evaluated for their
+            solution (cphf.solve_two_level); fx itself only if that leaves
+            residuals above residual_tol. The solution is that of fx to
+            residual_tol.
+        second_order : dict
+            Gets 'de2' [natm,natm,3,3] (with residual_tol): what hess_elec
+            adds to the terms it takes from these orbitals, so that they are
+            right to second order in the residuals of the equations. With x
+            the solution before its last update, x0 the uncoupled one and r
+            the residual, the terms of the perturbations A and B are off by
+            4 (x_A - x0_A) r_B at first order: nothing for the plain solver on
+            one block of atoms (r is orthogonal to the trial vectors that
+            x - x0 is made of), but not for the solution of a cheaper model,
+            nor between two blocks.
     '''
     mol = mf.mol
     log = logger.new_logger(mf, verbose)
@@ -668,6 +691,7 @@ def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
     mo1s = [None] * mol.natm
     e1s = [None] * mol.natm
     aoslices = mol.aoslice_by_atom()
+    kept = [] if second_order is not None and residual_tol is not None else None
     for ia0, ia1 in lib.prange(0, len(atmlst), blksize):
         s1vo = []
         h1vo = []
@@ -690,11 +714,17 @@ def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
             mo1, e1 = cphf.solve(fx, mo_energy, mo_occ, h1vo, s1vo,
                                  max_cycle=max_cycle, level_shift=level_shift, tol=tol,
                                  verbose=log)
-        else:
+        elif two_level is None:
             mo1, e1 = cphf.solve_residual(fx, mo_energy, mo_occ, h1vo, s1vo,
                                           max_cycle=max_cycle, tol=residual_tol,
                                           verbose=log, level_shift=level_shift,
-                                          scale_trials=scale_trials)
+                                          scale_trials=scale_trials, second_order=kept)
+        else:
+            mo1, e1 = cphf.solve_two_level(fx, two_level[0], two_level[1], mo_energy, mo_occ,
+                                           h1vo, s1vo, max_cycle=max_cycle, tol=residual_tol,
+                                           verbose=log, level_shift=level_shift,
+                                           scale_trials=scale_trials, second_order=kept,
+                                           cheap_tol=_two_level_cheap_tol(residual_tol))
         mo1 = numpy.einsum('pq,xqi->xpi', mo_coeff, mo1).reshape(-1,3,nao,nocc)
         e1 = e1.reshape(-1,3,nocc,nocc)
 
@@ -703,7 +733,77 @@ def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
             mo1s[ia] = mo1[k]
             e1s[ia] = e1[k].reshape(3,nocc,nocc)
         mo1 = e1 = None
+    if kept:
+        second_order['de2'] = _second_order_term(kept, len(atmlst), 4.)
     return mo1s, e1s
+
+# The tolerance of the cheap model's equations in the two-level CPHF, as a fraction of the tolerance of the
+# model's own (cphf.solve_two_level): the residuals of the model are the cheap model's plus the difference
+# of the two responses of the solution, which this leaves room for. Above tolerance they cost a cycle with the
+# model's own response for the perturbations concerned.
+TWO_LEVEL_CHEAP_TOL = .9
+# ... of a tolerance no tighter than this. The two responses differ by about as much in the solver's measure
+# (up to 9e-5 for the VV10 response on grids of level 0 against level 1, wB97M-V/def2-TZVPD), and what the
+# cheap model's equations are solved beyond it, the model's own cycles do again from a new set of trial
+# vectors: with it a tighter cphf_residual_tol costs no more than with the plain solver.
+TWO_LEVEL_CHEAP_TOL_FLOOR = 1e-4
+
+def _two_level_cheap_tol(residual_tol):
+    return max(residual_tol, TWO_LEVEL_CHEAP_TOL_FLOOR) * TWO_LEVEL_CHEAP_TOL
+
+def _second_order_term(kept, natm, factor):
+    '''-factor (x_A - x0_A) r_B as [natm,natm,3,3], from the pairs (x - x0, r) of the blocks of
+    perturbations (second_order of cphf.solve_residual): see solve_mo1'''
+    n = sum(len(d) for d, r in kept)
+    assert n == natm * 3
+    w = numpy.empty((n,n))
+    p0 = 0
+    for d, _ in kept:
+        p1 = p0 + len(d)
+        q0 = 0
+        for _, r in kept:
+            q1 = q0 + len(r)
+            w[p0:p1,q0:q1] = lib.dot(d, r.T)
+            q0 = q1
+        p0 = p1
+    w *= -factor
+    return w.reshape(natm,3,natm,3).transpose(0,2,1,3)
+
+def _first_array(mo1):
+    '''The first array of the first order orbitals that solve_mo1 returns: a list over the atoms,
+    or one such list per spin'''
+    while mo1 is not None and not isinstance(mo1, numpy.ndarray):
+        mo1 = next((x for x in mo1 if x is not None), None)
+    return mo1
+
+def _keep_second_order(hessobj, mo1, de2):
+    '''Keeps de2, the 'de2' of solve_mo1's second_order, on hessobj for the hess_elec that gets
+    the first order orbitals mo1 it belongs to (_take_second_order). The orbitals are known by a
+    weak reference to their first array: nothing keeps them alive.'''
+    first = None if de2 is None else _first_array(mo1)
+    hessobj._cphf_second_order = None if first is None else (weakref.ref(first), de2)
+
+def _take_second_order(hessobj, mo1):
+    '''The term kept for the first order orbitals mo1, where they are the arrays that the
+    solve_mo1 of hessobj returned last; otherwise None'''
+    kept = getattr(hessobj, '_cphf_second_order', None)
+    if kept is not None:
+        first = kept[0]()
+        if first is not None and first is _first_array(mo1):
+            return kept[1]
+
+class _LazyVind:
+    '''The response function gen_vind(*args), made when it is first called: that of a model, for
+    a solver that may not need it (the two-level CPHF)'''
+    def __init__(self, gen_vind, *args):
+        self.gen_vind = gen_vind
+        self.args = args
+        self.fx = None
+
+    def __call__(self, mo1):
+        if self.fx is None:
+            self.fx = self.gen_vind(*self.args)
+        return self.fx(mo1)
 
 def gen_vind(mf, mo_coeff, mo_occ):
     nao, nmo = mo_coeff.shape
@@ -846,6 +946,27 @@ def _sgx_response_scf(mf, level, auxbasis=None, log_label='CPHF response'):
                     'direct J' if auxbasis is None else 'RI-J', level, sgx.grids.weights.size)
     return mf_sgx
 
+def _cphf_response(hessobj, gen_vind, fx, mo_coeff, mo_occ, residual_tol, verbose=None):
+    '''(fx, two_level) for the solve_mo1 of a Hessian object: the response function of its CPHF
+    equations (None: that of hessobj.base, which solve_mo1 makes) and, for the two-level CPHF,
+    (fx_cheap, fx_diff) of hessobj.gen_vind_two_level, or None. A response function given as fx is
+    used as it is. gen_vind: that of the module of hessobj (restricted or unrestricted).'''
+    if fx is not None:
+        return fx, None
+    mf = hessobj.base
+    if hessobj.sgx_response:
+        mf = _sgx_response_scf(mf, hessobj.sgx_response_level, hessobj.sgx_response_auxbasis)
+    two_level = None
+    gen_two_level = getattr(hessobj, 'gen_vind_two_level', None)
+    if hessobj.cphf_two_level and residual_tol is not None and gen_two_level is not None:
+        two_level = gen_two_level(mf, mo_coeff, mo_occ, verbose)
+    if two_level is not None:
+        # the model's own response function only if the solver asks for it
+        fx = _LazyVind(gen_vind, mf, mo_coeff, mo_occ)
+    elif hessobj.sgx_response:
+        fx = gen_vind(mf, mo_coeff, mo_occ)
+    return fx, two_level
+
 def _sgx_deriv_k(hessobj, mos_occ, omega, alpha, hyb, with_ek=True, with_ao=False):
     '''The exchange terms of HessianBase.sgx_deriv for the occupied orbitals mos_occ of each spin
     (one array for a restricted reference): (ek, kocc, kao) of sgx.sgx_hess.get_k_deriv on the SGX
@@ -987,6 +1108,19 @@ class HessianBase(lib.StreamObject):
     # calls. Quantities linear in the CPHF solution need a tighter tol than
     # the Hessian does (pyscf.eph keeps cphf.solve).
     cphf_residual_tol = 1e-4
+    # Two-level CPHF (with cphf_residual_tol; functionals with a VV10 term, RKS
+    # and UKS): the cycles of trial vectors take the VV10 response on grids of
+    # level cphf_two_level_nlcgrids_level (a Grids object is used as it is),
+    # where its sum over all pairs of points is a small fraction of the one on
+    # the grids of the VV10 response (mf.second_nlcgrids if set, otherwise
+    # mf.nlcgrids). On these it is evaluated once, for the solution, and the
+    # residuals are those of the model itself: where they are above
+    # cphf_residual_tol the solver goes on with the model's own response
+    # (cphf.solve_two_level). The Hessian is the model's to second order in
+    # the residuals, as with the plain solver. False, or the level None: the
+    # plain solver.
+    cphf_two_level = getattr(__config__, 'hessian_rhf_cphf_two_level', True)
+    cphf_two_level_nlcgrids_level = getattr(__config__, 'hessian_rhf_cphf_two_level_nlcgrids_level', 0)
     # Seminumerical exchange for the exchange terms at fixed orbitals of a hybrid
     # functional's Hessian: the second derivatives of the exchange energy and
     # the exchange part of the Fock matrix derivatives, in place of the
@@ -1020,6 +1154,7 @@ class HessianBase(lib.StreamObject):
     _keys = {
         'mol', 'base', 'atmlst', 'de', 'max_cycle', 'level_shift',
         'sgx_response', 'sgx_response_level', 'sgx_response_auxbasis', 'cphf_residual_tol',
+        'cphf_two_level', 'cphf_two_level_nlcgrids_level',
         'sgx_deriv', 'sgx_deriv_level', 'sgx_deriv_auxbasis',
     }
 
@@ -1118,15 +1253,17 @@ class HessianBase(lib.StreamObject):
         # unit size, and density fitting has no such screening to gain from.
         scale_trials = (fx is None and not self.sgx_response
                         and not getattr(self.base, 'with_df', None))
-        if self.sgx_response:
-            if fx is None:
-                fx = gen_vind(_sgx_response_scf(self.base, self.sgx_response_level,
-                                                self.sgx_response_auxbasis),
-                              mo_coeff, mo_occ)
-        return solve_mo1(self.base, mo_energy, mo_coeff, mo_occ, h1ao,
-                         fx, atmlst, max_memory, verbose,
-                         max_cycle=self.max_cycle, level_shift=self.level_shift,
-                         residual_tol=residual_tol, scale_trials=scale_trials, h1occ=h1occ)
+        fx, two_level = _cphf_response(self, gen_vind, fx, mo_coeff, mo_occ, residual_tol,
+                                       verbose)
+        second_order = {}
+        out = solve_mo1(self.base, mo_energy, mo_coeff, mo_occ, h1ao,
+                        fx, atmlst, max_memory, verbose,
+                        max_cycle=self.max_cycle, level_shift=self.level_shift,
+                        residual_tol=residual_tol, scale_trials=scale_trials, h1occ=h1occ,
+                        two_level=two_level, second_order=second_order)
+        # for the hess_elec that gets these orbitals
+        _keep_second_order(self, out[0], second_order.get('de2'))
+        return out
 
     def hess_nuc(self, mol=None, atmlst=None):
         if mol is None: mol = self.mol

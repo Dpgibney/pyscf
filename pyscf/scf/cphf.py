@@ -295,7 +295,8 @@ class _KrylovLines:
                           logger.perf_counter() - self.t0[1], self.cycle)
 
 def solve_residual(fvind, mo_energy, mo_occ, h1, s1, max_cycle=50, tol=1e-4,
-                   verbose=logger.WARN, level_shift=0, scale_trials=False):
+                   verbose=logger.WARN, level_shift=0, scale_trials=False,
+                   x0=None, v0=None, second_order=None, raw=False):
     '''The equations of solve_withs1 for real orbitals and perturbations, solved
     until the true residual of every perturbation is below tol.
 
@@ -334,6 +335,29 @@ def solve_residual(fvind, mo_energy, mo_occ, h1, s1, max_cycle=50, tol=1e-4,
             linear, so only what the density screening of its integrals can
             skip changes: the later cycles cost less. Only for a fvind whose
             absolute thresholds are far below 1e-6, such as direct SCF's
+        x0 : array [nset,nmo,nocc]
+            First order orbitals whose virtual block the solution starts
+            from, in place of the uncoupled solution: those of a call with
+            raw, for a cheaper fvind for example (solve_two_level)
+        v0 : array [nset,nmo,nocc]
+            fvind of the start (the virtual block of x0 with the occupied
+            block -s1/2), where the caller has it: fvind is then evaluated
+            for trial vectors only, and not at all where the residuals of the
+            start are below tol
+        second_order : list
+            Gets (d, r), [nset,nvir*nocc] each: the virtual block of the
+            solution before its last update minus the uncoupled solution,
+            and the residual. The bilinear form of two perturbations A and B
+            that a Hessian takes from the returned orbitals differs from its
+            value at second order in the residuals by the dot products
+            d_A r_B: they vanish where d is in the span of V (no x0, and A, B
+            solved together), and are the first-order error otherwise
+            (hessian.rhf.solve_mo1 collects them).
+        raw : bool
+            Return the first order orbitals before their last update and
+            fvind of them, [nset,nmo,nocc] each, in place of the orbitals and
+            the energies: the x0 and (with what fvind lacks) the v0 of a
+            call for another fvind
 
     Returns:
         First order orbital coefficients (in MO basis) and first order orbital
@@ -359,11 +383,21 @@ def solve_residual(fvind, mo_energy, mo_occ, h1, s1, max_cycle=50, tol=1e-4,
     nset = hs.shape[0]
 
     mo1 = numpy.empty_like(hs)
-    mo1[:,viridx] = -hs[:,viridx] / e_ai
+    if x0 is None:
+        mo1[:,viridx] = -hs[:,viridx] / e_ai
+    else:
+        mo1[:,viridx] = numpy.asarray(x0).reshape(nset,nmo,nocc)[:,viridx]
     mo1[:,occidx] = -s1[:,occidx] * .5
-    v1 = fvind(mo1).reshape(nset,nmo,nocc)
+    if v0 is None:
+        v1 = fvind(mo1).reshape(nset,nmo,nocc)
+    else:
+        # a copy: it becomes fvind of the solution
+        v1 = numpy.array(v0, dtype=numpy.double).reshape(nset,nmo,nocc)
     # -(e_ai x0 + fvind(x0) + hs) on the virtual block
-    r0 = -v1[:,viridx].reshape(nset,ndim)
+    if x0 is None:
+        r0 = -v1[:,viridx].reshape(nset,ndim)
+    else:
+        r0 = -(v1[:,viridx] + hs[:,viridx] + mo1[:,viridx] * e_ai).reshape(nset,ndim)
 
     vs = []  # the trial vectors V, a block per cycle
     mvs = []  # M V
@@ -423,6 +457,10 @@ def solve_residual(fvind, mo_energy, mo_occ, h1, s1, max_cycle=50, tol=1e-4,
         v1[:,viridx] += (_combine_blocks(c, mvs) - xv * diag).reshape(nset,nvir,nocc)
         v1[:,occidx] += _combine_blocks(c, voo).reshape(nset,nocc,nocc)
     log.timer('CPHF solver', *t0)
+    if second_order is not None:
+        second_order.append(((mo1[:,viridx] + hs[:,viridx] / e_ai).reshape(nset,ndim), r))
+    if raw:
+        return mo1, v1
 
     hs += v1
     mo1[:,viridx] = hs[:,viridx] / (e_i - e_a[:,None])
@@ -434,3 +472,47 @@ def solve_residual(fvind, mo_energy, mo_occ, h1, s1, max_cycle=50, tol=1e-4,
     else:
         assert h1.ndim == 2
         return mo1[0], mo_e1[0]
+
+def solve_two_level(fvind, fvind_cheap, fvind_diff, mo_energy, mo_occ, h1, s1,
+                    max_cycle=50, tol=1e-4, verbose=logger.WARN, level_shift=0,
+                    scale_trials=False, second_order=None, cheap_tol=None):
+    '''solve_residual for fvind by way of a cheaper response function.
+
+    The equations of fvind_cheap are solved first, to cheap_tol. fvind of
+    their solution is fvind_cheap of it, which the solver has from its trial
+    vectors, plus fvind_diff of it, one evaluation of the terms in which the
+    two differ. solve_residual then goes on from there for fvind: where the
+    residuals of the start are below tol it evaluates nothing more, otherwise
+    fvind for the preconditioned residuals of the perturbations that are
+    left. The solution is fvind's to tol either way; the cycles of trial
+    vectors are fvind_cheap's.
+
+    The start is not the solution of fvind in the span of its own trial
+    vectors: a Hessian needs the term of second_order (see solve_residual).
+
+    Args:
+        fvind_cheap : function
+            A response function close to fvind (the residuals that its
+            solution has for fvind are the size of fvind_diff of it), and
+            cheaper
+        fvind_diff : function
+            fvind - fvind_cheap, [nset,nmo,nocc] for orbitals [nset,nmo,nocc]
+
+    Kwargs:
+        cheap_tol : float
+            The tol of the equations of fvind_cheap, by default tol. The
+            residuals of fvind are these plus fvind_diff of the solution:
+            below tol they leave room for it.
+    '''
+    log = logger.new_logger(verbose=verbose)
+    if cheap_tol is None:
+        cheap_tol = tol
+    mo1, v1 = solve_residual(fvind_cheap, mo_energy, mo_occ, h1, s1, max_cycle=max_cycle,
+                             tol=cheap_tol, verbose=log, level_shift=level_shift,
+                             scale_trials=scale_trials, raw=True)
+    v1 += numpy.asarray(fvind_diff(mo1)).reshape(v1.shape)
+    log.info('Two-level CPHF: the residuals of the model itself at this solution, and the cycles '
+             'that they leave for its own response')
+    return solve_residual(fvind, mo_energy, mo_occ, h1, s1, max_cycle=max_cycle, tol=tol,
+                          verbose=log, level_shift=level_shift, scale_trials=scale_trials,
+                          x0=mo1, v0=v1, second_order=second_order)

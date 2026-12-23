@@ -19,7 +19,7 @@ import unittest
 from unittest import mock
 import numpy
 from pyscf import gto, scf, dft, lib
-from pyscf.scf import cphf, _response_functions
+from pyscf.scf import cphf, ucphf, _response_functions
 from pyscf.sgx import sgx, sgx_jk
 from pyscf.hessian import rhf as rhf_hess
 
@@ -68,7 +68,152 @@ def _toy_problem(nset=3, nocc=3, nvir=5, seed=7):
     e1 = (hs + v)[:,:nocc] + x[:,:nocc] * (e_i[:,None] - e_i)
     return fvind, mo_energy, mo_occ, h1, s1, x, e1
 
+def _toy_problem_uhf(nset=3, nocc=(3, 2), nvir=(5, 6), seed=11):
+    '''The equations of a small random system of two spins, with a symmetric coupling of all blocks'''
+    rng = numpy.random.default_rng(seed)
+    nmo = [nocc[k] + nvir[k] for k in range(2)]
+    ndim = sum(nmo[k] * nocc[k] for k in range(2))
+    a = rng.random((ndim, ndim))
+    kmat = (a + a.T) * .03
+    mo_energy = [numpy.append(numpy.sort(-1 - rng.random(nocc[k])), numpy.sort(.5 + 3*rng.random(nvir[k])))
+                 for k in range(2)]
+    mo_occ = [numpy.array([1]*nocc[k] + [0]*nvir[k]) for k in range(2)]
+    h1 = [rng.random((nset, nmo[k], nocc[k])) - .5 for k in range(2)]
+    s1 = [rng.random((nset, nmo[k], nocc[k])) - .5 for k in range(2)]
+    for k in range(2):
+        s1[k][:,:nocc[k]] = s1[k][:,:nocc[k]] + s1[k][:,:nocc[k]].transpose(0,2,1)
+    def fvind(x):
+        return numpy.dot(numpy.asarray(x).reshape(-1, ndim), kmat)
+    return fvind, mo_energy, mo_occ, h1, s1, ndim
+
+def _symmetric(n, seed):
+    b = numpy.random.default_rng(seed).random((n, n)) - .5
+    return b + b.T
+
 class KnownValues(unittest.TestCase):
+    def test_solve_residual_start(self):
+        # raw: the orbitals before their last update and fvind of them. From there with v0: no
+        # fvind at all, and the same orbitals and energies
+        fvind, mo_energy, mo_occ, h1, s1, x, e1 = _toy_problem()
+        ref = cphf.solve_residual(fvind, mo_energy, mo_occ, h1, s1, tol=1e-6)
+        mo1, v1 = cphf.solve_residual(fvind, mo_energy, mo_occ, h1, s1, tol=1e-6, raw=True)
+        self.assertLess(abs(v1 - fvind(mo1)).max(), 1e-13)
+        out = cphf.solve_residual(None, mo_energy, mo_occ, h1, s1, tol=1e-6, x0=mo1, v0=v1)
+        self.assertLess(abs(out[0] - ref[0]).max(), 1e-13)
+        self.assertLess(abs(out[1] - ref[1]).max(), 1e-13)
+        # a start without its response, and short of the tolerance
+        out = cphf.solve_residual(fvind, mo_energy, mo_occ, h1, s1, tol=1e-10, x0=mo1)
+        self.assertLess(abs(out[0] - x).max(), 1e-9)
+        self.assertLess(abs(out[1] - e1).max(), 1e-9)
+
+        fvind, mo_energy, mo_occ, h1, s1, ndim = _toy_problem_uhf()
+        ref = ucphf.solve_residual(fvind, mo_energy, mo_occ, h1, s1, tol=1e-6)
+        mo1, v1 = ucphf.solve_residual(fvind, mo_energy, mo_occ, h1, s1, tol=1e-6, raw=True)
+        packed = numpy.hstack([m.reshape(len(m), -1) for m in mo1])
+        self.assertLess(abs(numpy.hstack([v.reshape(len(v), -1) for v in v1]) - fvind(packed)).max(), 1e-13)
+        out = ucphf.solve_residual(None, mo_energy, mo_occ, h1, s1, tol=1e-6, x0=mo1, v0=v1)
+        for k in range(2):
+            self.assertLess(abs(out[0][k] - ref[0][k]).max(), 1e-13)
+            self.assertLess(abs(out[1][k] - ref[1][k]).max(), 1e-13)
+
+    def test_solve_two_level(self):
+        # the equations of fvind through those of a cheaper response function: fvind is not
+        # evaluated where the two differ by less than the tolerance, and the solution is fvind's
+        # where they differ by more
+        fvind, mo_energy, mo_occ, h1, s1, x, e1 = _toy_problem()
+        nset, nmo, nocc = h1.shape
+        b = _symmetric(nmo*nocc, 3)
+        for eps, needed in ((1e-13, False), (3e-3, True)):
+            def diff(m):
+                return numpy.dot(m.reshape(len(m), -1), b * eps).reshape(len(m), nmo, nocc)
+            calls = []
+            def f(m):
+                calls.append(len(m))
+                return fvind(m)
+            mo1, mo_e1 = cphf.solve_two_level(f, lambda m: fvind(m) - diff(m), diff, mo_energy, mo_occ,
+                                              h1, s1, tol=1e-10, cheap_tol=5e-11)
+            self.assertEqual(bool(calls), needed)
+            self.assertLess(abs(mo1 - x).max(), 1e-9)
+            self.assertLess(abs(mo_e1 - e1).max(), 1e-9)
+
+        fvind, mo_energy, mo_occ, h1, s1, ndim = _toy_problem_uhf()
+        ref = ucphf.solve_residual(fvind, mo_energy, mo_occ, h1, s1, tol=1e-11)
+        b = _symmetric(ndim, 3)
+        for eps, needed in ((1e-13, False), (3e-3, True)):
+            def diff(m):
+                return numpy.dot(numpy.asarray(m).reshape(-1, ndim), b * eps)
+            calls = []
+            def f(m):
+                calls.append(len(m))
+                return fvind(m)
+            mo1, mo_e1 = ucphf.solve_two_level(f, lambda m: fvind(m) - diff(m), diff, mo_energy, mo_occ,
+                                               h1, s1, tol=1e-10, cheap_tol=5e-11)
+            self.assertEqual(bool(calls), needed)
+            for k in range(2):
+                self.assertLess(abs(mo1[k] - ref[0][k]).max(), 1e-9)
+                self.assertLess(abs(mo_e1[k] - ref[1][k]).max(), 1e-9)
+
+    def test_second_order_term(self):
+        # What a Hessian takes from the orbitals of two perturbations A and B,
+        # 4 [(h1 - s1 e)_A mo1_B - s1oo_A mo_e1_B / 2], is off by 4 (x_A - x0_A) r_B at first order
+        # in the residuals r: nothing for the plain solver, whose r is orthogonal to x - x0, and
+        # the error of the solution of a cheaper model within the tolerance
+        fvind, mo_energy, mo_occ, h1, s1, x, e1 = _toy_problem(nset=6)
+        nset, nmo, nocc = h1.shape
+        hs = h1 - s1 * mo_energy[:nocc]
+        def terms(mo1, mo_e1):
+            return 4 * (numpy.einsum('api,bpi->ab', hs, mo1)
+                        - .5 * numpy.einsum('aij,bij->ab', s1[:,:nocc], mo_e1))
+        ref = terms(x, e1)
+        kept = []
+        out = cphf.solve_residual(fvind, mo_energy, mo_occ, h1, s1, tol=1e-4, second_order=kept)
+        d, r = kept[0]
+        self.assertLess(abs(d.dot(r.T)).max(), 1e-14)
+        self.assertLess(abs(terms(*out) - ref).max(), 1e-8)
+
+        b = _symmetric(nmo*nocc, 3) * 1e-5
+        def diff(m):
+            return numpy.dot(m.reshape(len(m), -1), b).reshape(len(m), nmo, nocc)
+        kept = []
+        out = cphf.solve_two_level(None, lambda m: fvind(m) - diff(m), diff, mo_energy, mo_occ, h1, s1,
+                                   tol=1e-4, cheap_tol=5e-5, second_order=kept)
+        d, r = kept[0]
+        first = abs(terms(*out) - ref).max()
+        self.assertGreater(first, 1e-7)
+        self.assertLess(abs(terms(*out) - 4 * d.dot(r.T) - ref).max(), 1e-8)
+        # hessian.rhf._second_order_term: that term as hess_elec adds it, [natm,natm,3,3], from the
+        # blocks of atoms of a solve
+        w = rhf_hess._second_order_term([(d[:3], r[:3]), (d[3:], r[3:])], 2, 4.)
+        self.assertLess(abs(w.transpose(0,2,1,3).reshape(6,6) + 4 * d.dot(r.T)).max(), 1e-15)
+        # the plain solver on two blocks of perturbations, as hessian.rhf.solve_mo1 solves the atoms
+        # that do not fit in one: the terms between the blocks need it too
+        kept = []
+        outs = [cphf.solve_residual(fvind, mo_energy, mo_occ, h1[k:k+3], s1[k:k+3], tol=1e-4,
+                                    second_order=kept) for k in (0, 3)]
+        got = terms(numpy.vstack([o[0] for o in outs]), numpy.vstack([o[1] for o in outs]))
+        w = rhf_hess._second_order_term(kept, 2, 4.).transpose(0,2,1,3).reshape(6,6)
+        low = numpy.tril(numpy.ones((6,6), dtype=bool))
+        self.assertGreater(abs(got - ref)[low].max(), 1e-7)     # 3.2e-7, between the blocks
+        self.assertLess(abs(got + w - ref)[low].max(), 1e-8)    # 2.5e-9
+
+        # unrestricted: 2 (x_A - x0_A) r_B, the vectors those of both spins
+        fvind, mo_energy, mo_occ, h1, s1, ndim = _toy_problem_uhf()
+        nocc = [h1[k].shape[2] for k in range(2)]
+        hs = [h1[k] - s1[k] * mo_energy[k][:nocc[k]] for k in range(2)]
+        def uterms(mo1, mo_e1):
+            return 2 * sum(numpy.einsum('api,bpi->ab', hs[k], mo1[k])
+                           - .5 * numpy.einsum('aij,bij->ab', s1[k][:,:nocc[k]], mo_e1[k]) for k in range(2))
+        ref = uterms(*ucphf.solve_residual(fvind, mo_energy, mo_occ, h1, s1, tol=1e-11))
+        b = _symmetric(ndim, 3) * 1e-5
+        def udiff(m):
+            return numpy.dot(numpy.asarray(m).reshape(-1, ndim), b)
+        kept = []
+        out = ucphf.solve_two_level(None, lambda m: fvind(m) - udiff(m), udiff, mo_energy, mo_occ, h1, s1,
+                                    tol=1e-4, cheap_tol=5e-5, second_order=kept)
+        d, r = kept[0]
+        self.assertGreater(abs(uterms(*out) - ref).max(), 1e-7)
+        self.assertLess(abs(uterms(*out) - 2 * d.dot(r.T) - ref).max(), 1e-8)
+
     def test_solve_residual_against_dense(self):
         fvind, mo_energy, mo_occ, h1, s1, x, e1 = _toy_problem()
         mo1, mo_e1 = cphf.solve_residual(fvind, mo_energy, mo_occ, h1, s1, tol=1e-10)

@@ -2214,6 +2214,88 @@ def get_vnlc_resp_mo(mf, mol, mo_coeff, mo_occ, a, max_memory, out, ao_out=False
         f_rho_t = f_gamma_t = nabla_rho_t = None
     return out
 
+def _gen_vind_two_level(hessobj, mf, mo_coeff, mo_occ, verbose=None):
+    '''(fx_cheap, fx_diff) for the two-level CPHF of a Hessian (HessianBase.cphf_two_level,
+    cphf.solve_two_level), for restricted and unrestricted orbitals; None where it does not apply.
+
+    fx_cheap is the response function of the SCF object mf (hessian.rhf.gen_vind, or hessian.uhf.gen_vind)
+    with its VV10 response on grids of level hessobj.cphf_two_level_nlcgrids_level, and fx_diff the VV10
+    response on its own grids (mf.second_nlcgrids if set, otherwise mf.nlcgrids) minus the one on those:
+    two calls of get_vnlc_resp_mo. It does not apply without a VV10 term, where get_vnlc_resp_mo has no
+    kernels for the grids, or where the coarse grids have more than half of the points (a quarter of the
+    pairs) of the response's own.'''
+    level = hessobj.cphf_two_level_nlcgrids_level
+    if level is None or not mf.do_nlc():
+        return None
+    log = logger.new_logger(hessobj, verbose)
+    mol = mf.mol
+    own = _vv10_response_grids(mf)
+    if isinstance(level, gen_grid.Grids):
+        coarse = level
+    else:
+        coarse = gen_grid.Grids(mol)
+        coarse.level = int(level)
+    nao = mol.nao
+    for grids in (own, coarse):
+        if grids.coords is None:
+            grids.build(with_non0tab=True)
+        if numint._fused_xc(mf._numint, mol, grids, nao, 'GGA', 2000, (), match_block_loop=False,
+                            radial_cache=False) is None:
+            return None
+    if coarse.weights.size * 2 > own.weights.size:
+        return None
+    log.info('Two-level CPHF: the VV10 response of the trial vectors on grids of level %s, %d points; '
+             'on its own, %d points, for the solution', getattr(coarse, 'level', '?'),
+             coarse.weights.size, own.weights.size)
+    mf_cheap = mf.copy()
+    mf_cheap.second_nlcgrids = coarse
+    unrestricted = numpy.ndim(mo_occ[0]) > 0
+
+    def vv10_difference(q, occ, a, out, ao_out):
+        # the response on the grids of the model minus the one on the coarse grids (it is linear in a)
+        max_memory = max(2000, mf.max_memory*.8 - lib.current_memory()[0])
+        for obj, sign in ((mf, 1), (mf_cheap, -1)):
+            if get_vnlc_resp_mo(obj, mol, q, occ, a * sign, max_memory, out, ao_out=ao_out) is None:
+                raise RuntimeError('No VV10 response from the factors of the density matrices')
+        return out
+
+    if not unrestricted:
+        fx_cheap = rhf_hess.gen_vind(mf_cheap, mo_coeff, mo_occ)
+        nmo = mo_coeff.shape[1]
+        nocc = numpy.count_nonzero(mo_occ > 0)
+        def fx_diff(mo1):
+            mo1 = numpy.asarray(mo1).reshape(-1,nmo,nocc)
+            # *2 for double occupancy, as hessian.rhf.gen_vind
+            a = lib.einsum('pa,kai->kpi', mo_coeff, mo1) * 2
+            t0 = (logger.process_clock(), logger.perf_counter())
+            out = vv10_difference(mo_coeff, mo_occ, a, numpy.zeros(mo1.shape), False)
+            log.timer('the VV10 response of the solution on its own grids', *t0)
+            return out
+    else:
+        from pyscf.hessian import uhf as uhf_hess
+        fx_cheap = uhf_hess.gen_vind(mf_cheap, mo_coeff, mo_occ)
+        mocc = [mo_coeff[k][:,mo_occ[k]>0] for k in range(2)]
+        nmo = [mo_coeff[k].shape[1] for k in range(2)]
+        nocc = [mocc[k].shape[1] for k in range(2)]
+        na = nmo[0] * nocc[0]
+        # as scf._response_functions: the total density from the orbitals of both spins as one set
+        q_all = numpy.hstack(mocc)
+        def fx_diff(mo1):
+            mo1 = numpy.asarray(mo1).reshape(-1, na + nmo[1]*nocc[1])
+            nset = len(mo1)
+            a = numpy.concatenate(
+                [lib.einsum('pa,kai->kpi', mo_coeff[0], mo1[:,:na].reshape(nset,nmo[0],nocc[0])),
+                 lib.einsum('pa,kai->kpi', mo_coeff[1], mo1[:,na:].reshape(nset,nmo[1],nocc[1]))],
+                axis=2)
+            t0 = (logger.process_clock(), logger.perf_counter())
+            vq = vv10_difference(q_all, numpy.ones(sum(nocc)), a, numpy.zeros(a.shape), True)
+            log.timer('the VV10 response of the solution on its own grids', *t0)
+            out = numpy.empty_like(mo1)
+            out[:,:na] = lib.einsum('pa,kpi->kai', mo_coeff[0], vq[:,:,:nocc[0]]).reshape(nset,-1)
+            out[:,na:] = lib.einsum('pa,kpi->kai', mo_coeff[1], vq[:,:,nocc[0]:]).reshape(nset,-1)
+            return out
+    return fx_cheap, fx_diff
+
 def _check_mgga_grids(grids):
     mol = grids.mol
     atom_grid = grids.atom_grid
@@ -2704,6 +2786,7 @@ class Hessian(rhf_hess.HessianBase):
 
     partial_hess_elec = partial_hess_elec
     hess_elec = rhf_hess.hess_elec
+    gen_vind_two_level = _gen_vind_two_level
     make_h1 = make_h1
 
 from pyscf import dft

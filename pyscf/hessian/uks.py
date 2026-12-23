@@ -942,6 +942,7 @@ class Hessian(rhf_hess.HessianBase):
     hess_elec = uhf_hess.hess_elec
     gen_hop = uhf_hess.gen_hop
     solve_mo1 = uhf_hess.Hessian.solve_mo1
+    gen_vind_two_level = rks_hess._gen_vind_two_level
     partial_hess_elec = partial_hess_elec
     make_h1 = make_h1
 
