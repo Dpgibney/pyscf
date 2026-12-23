@@ -88,24 +88,18 @@ def partial_hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
 
     mem_now = lib.current_memory()[0]
     max_memory = max(2000, mf.max_memory*.9-mem_now)
-    veffa_diag, veffb_diag = _get_vxc_diag(hessobj, mo_coeff, mo_occ, max_memory)
-
-    aoslices = mol.aoslice_by_atom()
-    vxc_dma, vxc_dmb = _get_vxc_deriv2_dm(hessobj, mo_coeff, mo_occ, max_memory)
+    # the terms of the AOs' motion and, with hessobj.grid_response, the grid response
+    exc2, exc2_grid = rks_hess._get_exc_deriv2(hessobj, mo_coeff, mo_occ, max_memory)
     for i0, ia in enumerate(atmlst):
-        shl0, shl1, p0, p1 = aoslices[ia]
-        de2[i0,i0] += numpy.einsum('xypq,pq->xy', veffa_diag[:,:,p0:p1], dm0a[p0:p1])*2
-        de2[i0,i0] += numpy.einsum('xypq,pq->xy', veffb_diag[:,:,p0:p1], dm0b[p0:p1])*2
         for j0, ja in enumerate(atmlst[:i0+1]):
-            de2[i0,j0] += (vxc_dma[ia,ja] + vxc_dmb[ia,ja]) * 2
+            de2[i0,j0] += exc2[ia,ja]
 
         for j0 in range(i0):
             de2[j0,i0] = de2[i0,j0].T
 
-    if hessobj.grid_response:
-        de2 += rks_hess._get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory,
-                                                      dms=(dm0a, dm0b))[numpy.ix_(atmlst, atmlst)]
-        t1 = log.timer_debug1('grid response of the XC energy', *t1)
+    if exc2_grid is not None:
+        de2 += exc2_grid[numpy.ix_(atmlst, atmlst)]
+    t1 = log.timer_debug1('XC second derivatives at fixed orbitals', *t1)
 
     if mf.do_nlc():
         mo_sf, occ_sf = _total_density_orbitals(mo_coeff, mo_occ)

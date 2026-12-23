@@ -277,6 +277,120 @@ class KnownValues(unittest.TestCase):
         f = rks_hess._density_factors(mo, occ, .5 * dm)
         self.assertTrue(f[1] is None and abs(f[0] - .5 * dm).max() == 0)
 
+    def test_exc_deriv2(self):
+        # The terms of the AOs' motion in the XC second derivatives at fixed orbitals, from one pass over the
+        # grid without AO matrices, against the AO matrices of _get_vxc_diag and _get_vxc_deriv2_dm contracted
+        # with the density matrix: LDA, GGA and meta-GGA, for two molecules apart on small blocks of points
+        # (blocks without the AOs of some atoms), alone and with the grid response from the same pass
+        from pyscf.hessian import rks as rks_hess
+        mol1 = gto.M(atom='O 0 0 0.1; H 0 .76 .58; H 0.1 -.8 .5; O 0 9 0.1; H .7 9.6 0; H -.7 9.6 0.3',
+                     basis='6-31g*', verbose=0)
+        natm = mol1.natm
+        for xc in ('lda,vwn', 'pbe', 'tpss'):
+            with self.subTest(xc=xc):
+                mf = dft.RKS(mol1, xc=xc)
+                mf.grids.atom_grid = (30, 110)
+                mf.kernel()
+                hobj = mf.Hessian()
+                mo_coeff, mo_occ = mf.mo_coeff, mf.mo_occ
+                dm0 = mf.make_rdm1()
+                diag = rks_hess._get_vxc_diag(hobj, mo_coeff, mo_occ, 2000)
+                pair = rks_hess._get_vxc_deriv2_dm(hobj, mo_coeff, mo_occ, 2000)
+                ref = numpy.zeros((natm,natm,3,3))
+                for ia, (p0, p1) in enumerate(mol1.aoslice_by_atom()[:,2:]):
+                    ref[ia,ia] += numpy.einsum('xypq,pq->xy', diag[:,:,p0:p1], dm0[p0:p1]) * 2
+                    for ja in range(ia+1):
+                        ref[ia,ja] += pair[ia,ja] * 2
+                    for ja in range(ia):
+                        ref[ja,ia] = ref[ia,ja].T
+                for mem in (2000, 1e-3):
+                    e2, eg = rks_hess._get_exc_deriv2(hobj, mo_coeff, mo_occ, mem, grid_response=False)
+                    self.assertTrue(eg is None)
+                    self.assertAlmostEqual(abs(e2 - ref).max(), 0, 10)
+                    self.assertAlmostEqual(abs(e2 - e2.transpose(1,0,3,2)).max(), 0, 14)
+                e2g, eg = rks_hess._get_exc_deriv2(hobj, mo_coeff, mo_occ, 2000, grid_response=True)
+                self.assertAlmostEqual(abs(e2g - ref).max(), 0, 10)
+                eg0 = rks_hess._get_exc_deriv2_grid_response(hobj, mo_coeff, mo_occ, 2000)
+                self.assertAlmostEqual(abs(eg - eg0).max(), 0, 12)
+                self.assertTrue(abs(eg).max() > 1e-4)
+
+    def test_exc_deriv2_kernels(self):
+        # The sums of test_exc_deriv2 on a block of points against numpy: the kernel applied to the density
+        # responses, the terms with both derivatives on one AO, and those with one on each AO of a pair
+        # (signed squares of the orbitals' derivatives by atom, for potentials of both signs and of zero
+        # gradient, several batches of orbitals and a last chunk of points that is not full), for all the AOs
+        # and for a part of them
+        from pyscf.hessian import rks as rks_hess
+        mol1 = gto.M(atom=[['He', (.9*i, .3*(i % 3), .2*(i % 2))] for i in range(30)], basis='6-31g',
+                     verbose=0)
+        rng = numpy.random.default_rng(5)
+        nao, natm, ng, nocc = mol1.nao, mol1.natm, 77, 26
+        coords = rng.uniform(-1, 1, (ng, 3)) + numpy.array([13., .3, .1]) * rng.uniform(0, 2, (ng, 1))
+        C = rng.standard_normal((nao, nocc)) * .3
+        ao_all = numpy.asarray(mol1.eval_gto('GTOval_sph_deriv3', coords).transpose(0,2,1), order='C')
+        ao_atm = numpy.repeat(numpy.arange(natm), numpy.diff(mol1.aoslice_by_atom()[:,2:]).ravel())
+        D2 = rks_hess._D2
+        D3 = (((10, 11, 12), (11, 13, 14), (12, 14, 15)),
+              ((11, 13, 14), (13, 16, 17), (14, 17, 18)),
+              ((12, 14, 15), (14, 17, 18), (15, 18, 19)))
+
+        O = rng.standard_normal((2, 4, 3, 5, ng))
+        wf = rng.standard_normal((2, 5, 2, 5, ng))
+        self.assertAlmostEqual(abs(rks_hess._grid_fxc_dot(O, wf) -
+                                   numpy.einsum('sAxkg,sktlg->tAxlg', O, wf)).max(), 0, 12)
+
+        for xctype, ncomp in (('LDA', 1), ('GGA', 4), ('MGGA', 5)):
+            u = rng.standard_normal((ncomp, ng))
+            u[:,:5] = 0
+            u[1:4,5:9] = 0
+            u[0,9:12] = 0
+            u[4:,12:15] = 0
+            u[1:3,15:18] = 0
+            for idx in (numpy.arange(nao), numpy.sort(rng.choice(nao, 41, replace=False))):
+                with self.subTest(xctype=xctype, naos=idx.size):
+                    ao = numpy.asarray(ao_all[:,idx], order='C')
+                    orb = numpy.asarray(C[idx], order='C')
+                    seg = rks_hess._AtomSegments(ao_atm[idx], natm)
+                    nseg = seg.atoms.size
+                    X = numpy.einsum('pi,qi,cqg->cpg', orb, orb, ao[:4])
+                    runs = [slice(seg.loc[k], seg.loc[k+1]) for k in range(nseg)]
+                    G = numpy.array([[numpy.einsum('pg,pi->ig', ao[1+x][r], orb[r]) for x in range(3)]
+                                     for r in runs])
+                    P = 2 * numpy.einsum('g,sxig,tyig->sxty', u[0], G, G)
+                    Dg = numpy.zeros((nseg,3,3))
+                    for k, r in enumerate(runs):
+                        for x in range(3):
+                            for y in range(3):
+                                Dg[k,x,y] = 2 * numpy.einsum('pg,g,pg', ao[D2[x][y]][r], u[0], X[0][r])
+                    if ncomp > 1:
+                        H = numpy.array([[[numpy.einsum('pg,pi->ig', ao[D2[c][x]][r], orb[r])
+                                           for x in range(3)] for c in range(3)] for r in runs])
+                        P += 2 * numpy.einsum('cg,sxig,tcyig->sxty', u[1:4], G, H)
+                        P += 2 * numpy.einsum('cg,scxig,tyig->sxty', u[1:4], H, G)
+                        for k, r in enumerate(runs):
+                            for x in range(3):
+                                for y in range(3):
+                                    for c in range(3):
+                                        Dg[k,x,y] += 2 * numpy.einsum('pg,g,pg', ao[D2[x][y]][r], u[1+c],
+                                                                      X[1+c][r])
+                                        Dg[k,x,y] += 2 * numpy.einsum('pg,g,pg', ao[D3[x][y][c]][r], u[1+c],
+                                                                      X[0][r])
+                    if ncomp > 4:
+                        P += numpy.einsum('g,scxig,tcyig->sxty', u[4], H, H)
+                        for k, r in enumerate(runs):
+                            for x in range(3):
+                                for y in range(3):
+                                    for c in range(3):
+                                        Dg[k,x,y] += numpy.einsum('pg,g,pg', ao[D3[x][y][c]][r], u[4],
+                                                                  X[1+c][r])
+                    scale = abs(P).max()
+                    self.assertAlmostEqual(abs(rks_hess._grid_d2_pair(ao, orb, u, xctype, seg) - P).max()
+                                           / scale, 0, 12)
+                    nX = 1 if xctype == 'LDA' else 4
+                    Xk = numpy.asarray(X[:nX], order='C')
+                    self.assertAlmostEqual(abs(rks_hess._grid_d2_diag(ao, Xk, u, xctype, seg) - Dg).max()
+                                           / abs(Dg).max(), 0, 12)
+
     def test_cphf_xc_lowrank(self):
         # The CPHF operator with the XC response from the factors of the dms
         # (vind_mo of the response function, either path) against the one from

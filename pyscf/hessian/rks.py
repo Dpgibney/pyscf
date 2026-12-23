@@ -104,22 +104,18 @@ def partial_hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
 
     mem_now = lib.current_memory()[0]
     max_memory = max(2000, mf.max_memory*.9-mem_now)
-    veff_diag = _get_vxc_diag(hessobj, mo_coeff, mo_occ, max_memory)
-
-    aoslices = mol.aoslice_by_atom()
-    vxc_dm = _get_vxc_deriv2_dm(hessobj, mo_coeff, mo_occ, max_memory)
+    # the terms of the AOs' motion and, with hessobj.grid_response, the grid response
+    exc2, exc2_grid = _get_exc_deriv2(hessobj, mo_coeff, mo_occ, max_memory)
     for i0, ia in enumerate(atmlst):
-        shl0, shl1, p0, p1 = aoslices[ia]
-        de2[i0,i0] += numpy.einsum('xypq,pq->xy', veff_diag[:,:,p0:p1], dm0[p0:p1])*2
         for j0, ja in enumerate(atmlst[:i0+1]):
-            de2[i0,j0] += vxc_dm[ia,ja] * 2
+            de2[i0,j0] += exc2[ia,ja]
 
         for j0 in range(i0):
             de2[j0,i0] = de2[i0,j0].T
 
-    if hessobj.grid_response:
-        de2 += _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory)[numpy.ix_(atmlst, atmlst)]
-        t1 = log.timer_debug1('grid response of the XC energy', *t1)
+    if exc2_grid is not None:
+        de2 += exc2_grid[numpy.ix_(atmlst, atmlst)]
+    t1 = log.timer_debug1('XC second derivatives at fixed orbitals', *t1)
 
     if mf.do_nlc():
         de2 += _get_enlc_deriv2(hessobj, mo_coeff, mo_occ, max_memory)
@@ -2423,8 +2419,82 @@ def _block_owners(own):
         pos[found] = k[found]
     return atoms, pos
 
+_XC_CODE = {'LDA': 0, 'GGA': 1, 'MGGA': 2}
+
+def _grid_fxc_dot(O, wf):
+    """Y[t,A,D,l,g] = sum_{s,k} O[s,A,D,k,g] wf[s,k,t,l,g]: the kernel wf [nspin,ncomp,nspin,ncomp,ng] applied
+    to the density responses O [nspin,natm,3,ncomp,ng] (VXCgrid_fxc_dot, over the points in parallel)"""
+    nspin, natm, _, ncomp, ng = O.shape
+    wf = numpy.asarray(wf, dtype=numpy.double, order='C')
+    assert O.flags.c_contiguous and wf.shape == (nspin,ncomp,nspin,ncomp,ng)
+    Y = numpy.empty_like(O)
+    libdft.VXCgrid_fxc_dot(
+        Y.ctypes.data_as(ctypes.c_void_p), O.ctypes.data_as(ctypes.c_void_p),
+        wf.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(nspin), ctypes.c_int(natm*3),
+        ctypes.c_int(ncomp), ctypes.c_int(ng))
+    return Y
+
+def _grid_d2_diag(ao, X, u, xctype, seg):
+    """D[s,x,y] = sum_g sum_c u[c,g] d2rho_c/dR_A,x dR_A,y(g) of the terms with both derivatives on one AO
+    of the atom A of run s, [nseg,3,3], for X[c] = dm ao[c] on the points of ao [ncomp,nao,ng] (to third
+    derivatives; second for LDA) and the potential u [ncomp,ng] (VXCgrid_d2_diag)"""
+    nao, ng = ao.shape[1:]
+    u = numpy.asarray(u, dtype=numpy.double, order='C')
+    nseg = seg.atoms.size
+    assert ao.flags.c_contiguous and X.flags.c_contiguous and X.shape[1:] == (nao, ng)
+    q = numpy.zeros((nseg,6))
+    libdft.VXCgrid_d2_diag(
+        q.ctypes.data_as(ctypes.c_void_p), ao.ctypes.data_as(ctypes.c_void_p),
+        X.ctypes.data_as(ctypes.c_void_p), u.ctypes.data_as(ctypes.c_void_p),
+        seg.loc.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(nseg),
+        ctypes.c_int(_XC_CODE[xctype]), ctypes.c_int(ng), ctypes.c_int(nao))
+    return 2 * q[:,[0,1,2,1,3,4,2,4,5]].reshape(nseg,3,3)
+
+def _grid_d2_pair(ao, orb, u, xctype, seg):
+    """P[s,x,t,y] = sum_g sum_c u[c,g] d2rho_c/dR_A,x dR_B,y(g) of the terms with a derivative on an AO of
+    each of the atoms A, B of the runs s, t, [nseg,3,nseg,3] (symmetric), for the density of the orbitals
+    orb [nao,nocc] (times the square roots of their occupations) on the points of ao [ncomp,nao,ng] and the
+    potential u [ncomp,ng]: a sum over the points and the orbitals of products of the orbitals' derivatives
+    by atom (VXCgrid_d2_pair), in place of the nao x nao AO-derivative matrices of the potential"""
+    nao, ng = ao.shape[1:]
+    orb = numpy.asarray(orb, dtype=numpy.double, order='C')
+    u = numpy.asarray(u, dtype=numpy.double, order='C')
+    nseg = seg.atoms.size
+    assert ao.flags.c_contiguous and orb.shape[0] == nao
+    q = numpy.zeros((nseg*3,nseg*3))
+    libdft.VXCgrid_d2_pair(
+        q.ctypes.data_as(ctypes.c_void_p), ao.ctypes.data_as(ctypes.c_void_p),
+        orb.ctypes.data_as(ctypes.c_void_p), u.ctypes.data_as(ctypes.c_void_p),
+        seg.loc.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(nseg),
+        ctypes.c_int(_XC_CODE[xctype]), ctypes.c_int(ng), ctypes.c_int(nao), ctypes.c_int(orb.shape[1]))
+    return q.reshape(nseg,3,nseg,3)
+
+def _get_exc_deriv2(hessobj, mo_coeff, mo_occ, max_memory, grid_response=None):
+    """The XC energy's second derivative at fixed orbitals, for RKS or, with the mo_coeff and mo_occ of the
+    two spins, UKS: (de2, de2_grid), [natm,natm,3,3] each. de2 holds the terms of the AOs' motion,
+
+        sum_g w (fxc drho_AO drho_AO + vxc d2rho_AO)
+
+    which are those of _get_vxc_diag and _get_vxc_deriv2_dm contracted with the density matrix, here without
+    their AO matrices: with the density matrix as a sum over the occupied orbitals, drho_AO of all atoms
+    comes from one pass over the AOs (VXCgrid_orbital_response), the terms of d2rho_AO with both derivatives
+    on one AO likewise (VXCgrid_d2_diag), and those with one on each AO of a pair are products of the
+    orbitals' derivatives by atom (VXCgrid_d2_pair). de2_grid is the grid response of
+    _get_exc_deriv2_grid_response, from the same pass over the grid, with grid_response (None:
+    hessobj.grid_response); None without."""
+    if grid_response is None:
+        grid_response = hessobj.grid_response
+    if numpy.ndim(mo_occ) == 1:
+        mo_coeff, mo_occ = [mo_coeff], [mo_occ]
+        spin = 0
+    else:
+        spin = 1
+    factors = [_density_factors(c, o) for c, o in zip(mo_coeff, mo_occ)]
+    orbs = [numpy.asarray(c[:,o>0] * o[o>0]**.5, order='C') for c, o in zip(mo_coeff, mo_occ)]
+    return _exc_deriv2_pass(hessobj, factors, spin, max_memory, orbs, grid_response)
+
 def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory, dms=None):
-    '''The grid response of the XC energy's second derivative at fixed orbitals, [natm,natm,3,3], for RKS (the
+    """The grid response of the XC energy's second derivative at fixed orbitals, [natm,natm,3,3], for RKS (the
     density of mo_coeff, mo_occ) or, with dms [2,nao,nao], for the spin densities of UKS. With
     E = sum_g w_g eps(rho(r_g)), the terms
 
@@ -2432,7 +2502,20 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory, dms=Non
         + w vxc (d2rho - d2rho_AO)
 
     where drho = drho_AO + the motion of the point (nabla rho, on its atom), and the terms with drho_AO and
-    d2rho_AO alone are those of _get_vxc_diag and _get_vxc_deriv2_dm.'''
+    d2rho_AO alone are those of _get_exc_deriv2 (_get_vxc_diag and _get_vxc_deriv2_dm), which gives both in
+    one pass over the grid."""
+    if dms is None:
+        factors = [_density_factors(mo_coeff, mo_occ)]
+        spin = 0
+    else:
+        factors = [_density_factors(mo_coeff[s], mo_occ[s], dms[s]) for s in range(len(dms))]
+        spin = 1
+    return _exc_deriv2_pass(hessobj, factors, spin, max_memory, None, True)[1]
+
+def _exc_deriv2_pass(hessobj, factors, spin, max_memory, orbs, grid_response):
+    """(de2, de2_grid) of _get_exc_deriv2 for the density matrices L R^T of factors (_density_factors): de2
+    with orbs (the occupied orbitals of each spin times the square roots of their occupations), de2_grid
+    with grid_response; None otherwise"""
     mol = hessobj.mol
     mf = hessobj.base
     grids = hessobj.grids if hessobj.grids is not None else mf.grids
@@ -2442,20 +2525,18 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory, dms=Non
     xctype = ni._xc_type(mf.xc)
     natm = mol.natm
     nao = mol.nao
-    de2 = numpy.zeros((natm,natm,3,3))
-    if xctype not in ('LDA', 'GGA', 'MGGA'):
-        return de2
-    if dms is None:
-        factors = [_density_factors(mo_coeff, mo_occ)]
-        spin = 0
-    else:
-        factors = [_density_factors(mo_coeff[s], mo_occ[s], dms[s]) for s in range(len(dms))]
-        spin = 1
+    fixed = orbs is not None
+    de2 = numpy.zeros((natm,natm,3,3)) if grid_response else None
+    if xctype not in ('LDA', 'GGA', 'MGGA') or not (fixed or grid_response):
+        return (numpy.zeros((natm,natm,3,3)) if fixed else None), de2
     nspin = len(factors)
     ncomp = {'LDA': 1, 'GGA': 4, 'MGGA': 5}[xctype]
     ao_deriv = 2 if xctype == 'LDA' else 3
-    nX = 4 if xctype == 'LDA' else 10
-    table = _becke_radii_table(mol, grids)
+    if grid_response:
+        nX = 4 if xctype == 'LDA' else 10
+        table = _becke_radii_table(mol, grids)
+    else:
+        nX = 1 if xctype == 'LDA' else 4
     ao_atm = numpy.empty(nao, dtype=int)
     for ia, (p0, p1) in enumerate(mol.aoslice_by_atom()[:,2:]):
         ao_atm[p0:p1] = ia
@@ -2464,9 +2545,14 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory, dms=Non
     # responses of each atom
     nocc = max(L.shape[1] for L, R in factors)
     max_memory = _xc_block_memory(mf, max_memory, ao_deriv, (comp + nX*nspin + 6) * nao + nX*nocc
-                                  + natm*3*(ncomp*(nspin*2 + 1) + 4))
+                                  + natm*3*(ncomp*(nspin*3 + 1) + 4))
+    # of the AOs' motion: the terms of two atoms [A,x,B,y], and those of one
+    pair = numpy.zeros((natm,3,natm,3))
+    diag = numpy.zeros((natm,3,3))
+    xyz = numpy.arange(3)
     p1 = 0
-    prog = logger.Progress(hessobj, 'XC second derivatives, grid response', grids.weights.size)
+    prog = logger.Progress(hessobj, 'XC second derivatives at fixed orbitals' if fixed
+                           else 'XC second derivatives, grid response', grids.weights.size)
     for ao, mask, weight, coords \
             in prog.blocks(ni.block_loop(mol, grids, nao, ao_deriv, max_memory)):
         p0, p1 = p1, p1 + weight.size
@@ -2487,7 +2573,24 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory, dms=Non
             rho_in = rho_in[...,0,:]
         exc, vxc, fxc = ni.eval_xc_eff(mf.xc, rho_in, 2, xctype=xctype, spin=spin)[:3]
         vxc = vxc.reshape(nspin,ncomp,ng)
-        fxc = fxc.reshape(nspin,ncomp,nspin,ncomp,ng)
+        u = vxc * weight
+        wf = fxc.reshape(nspin,ncomp,nspin,ncomp,ng) * weight
+
+        if fixed:
+            # w fxc drho_AO drho_AO, and w vxc d2rho_AO: of one AO, of the AOs of two atoms
+            Y = _grid_fxc_dot(O, wf)
+            at = numpy.ix_(seg.atoms, xyz, seg.atoms, xyz)
+            for s in range(nspin):
+                pair += lib.dot(Y[s].reshape(natm*3,ncomp*ng),
+                                O[s].reshape(natm*3,ncomp*ng).T).reshape(natm,3,natm,3)
+                diag[seg.atoms] += _grid_d2_diag(ao_s, X[s], u[s], xctype, seg)
+                orb = orbs[s] if idx.size == nao else orbs[s][idx]
+                pair[at] += _grid_d2_pair(ao_s, orb, u[s], xctype, seg)
+            Y = None
+        if not grid_response:
+            O = X = ao_s = None
+            continue
+
         eps = exc.ravel() * rho[:,0].sum(axis=0)
 
         # sum_g d2w eps, and the derivatives of the weights
@@ -2510,8 +2613,7 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory, dms=Non
 
         # w fxc: the motion of the points of G with the orbital response of B, of G (and the transposes);
         # w vxc: the motion of the points of G applied to the orbital response of B
-        u = vxc * weight
-        Y = numpy.einsum('tdkg,tkslg->sdlg', T, fxc * weight)
+        Y = numpy.einsum('tdkg,tkslg->sdlg', T, wf)
         nown = atoms.size
         S = numpy.zeros((nown,natm,3,3))
         for s in range(nspin):
@@ -2527,7 +2629,13 @@ def _get_exc_deriv2_grid_response(hessobj, mo_coeff, mo_occ, max_memory, dms=Non
             de2[:,G] += S[k]
             de2[G,G] -= S[k].sum(axis=0).T
         O = T = Y = Yk = X = S = ao_s = None
-    return de2
+    if not fixed:
+        return None, de2
+    # the kernel term is symmetric up to the rounding of its sums
+    pair = (pair + pair.transpose(2,3,0,1)) * .5
+    fix = pair.transpose(0,2,1,3).copy()
+    fix[numpy.arange(natm),numpy.arange(natm)] += diag
+    return fix, de2
 
 def _grid_response_wv_(wv, vxc, own, dw, fac):
     '''Adds to wv [natm,3,ncomp,ng], fac times minus the potentials of the orbital response (as _get_vxc_deriv1

@@ -51,12 +51,6 @@ def partial_hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
     if mo_coeff is None:  mo_coeff = mf.mo_coeff
     if atmlst is None: atmlst = range(mol.natm)
 
-    nao, nmo = mo_coeff[0].shape
-    mocca = mo_coeff[0][:,mo_occ[0]>0]
-    moccb = mo_coeff[1][:,mo_occ[1]>0]
-    dm0a = numpy.dot(mocca, mocca.T)
-    dm0b = numpy.dot(moccb, moccb.T)
-
     omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, spin=mol.spin)
     hybrid = ni.libxc.is_hybrid_xc(mf.xc)
     de2, ej, ek = df_uhf_hess._partial_hess_ejk(hessobj, mo_energy, mo_coeff, mo_occ,
@@ -71,25 +65,18 @@ def partial_hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
 
     mem_now = lib.current_memory()[0]
     max_memory = max(2000, mf.max_memory*.9-mem_now)
-    veffa_diag, veffb_diag = uks_hess._get_vxc_diag(hessobj, mo_coeff, mo_occ, max_memory)
-    t1 = log.timer_debug1('contracting int2e_ipip1', *t1)
-
-    aoslices = mol.aoslice_by_atom()
-    vxc_dma, vxc_dmb = uks_hess._get_vxc_deriv2_dm(hessobj, mo_coeff, mo_occ, max_memory)
+    # the terms of the AOs' motion and, with hessobj.grid_response, the grid response
+    exc2, exc2_grid = rks_hess._get_exc_deriv2(hessobj, mo_coeff, mo_occ, max_memory)
     for i0, ia in enumerate(atmlst):
-        shl0, shl1, p0, p1 = aoslices[ia]
-        de2[i0,i0] += numpy.einsum('xypq,pq->xy', veffa_diag[:,:,p0:p1], dm0a[p0:p1])*2
-        de2[i0,i0] += numpy.einsum('xypq,pq->xy', veffb_diag[:,:,p0:p1], dm0b[p0:p1])*2
-
         for j0, ja in enumerate(atmlst[:i0+1]):
-            de2[i0,j0] += (vxc_dma[ia,ja] + vxc_dmb[ia,ja]) * 2
+            de2[i0,j0] += exc2[ia,ja]
 
         for j0 in range(i0):
             de2[j0,i0] = de2[i0,j0].T
 
-    if hessobj.grid_response:
-        de2 += rks_hess._get_exc_deriv2_grid_response(
-            hessobj, mo_coeff, mo_occ, max_memory, dms=(dm0a, dm0b))[numpy.ix_(atmlst, atmlst)]
+    if exc2_grid is not None:
+        de2 += exc2_grid[numpy.ix_(atmlst, atmlst)]
+    t1 = log.timer_debug1('XC second derivatives at fixed orbitals', *t1)
 
     log.timer('UKS partial hessian', *time0)
     return de2

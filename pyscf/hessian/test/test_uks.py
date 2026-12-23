@@ -128,6 +128,40 @@ class KnownValues(unittest.TestCase):
                 self.assertAlmostEqual(abs(hess[3] - ref).max(), 0, 6)
                 self.assertAlmostEqual(abs(hess.sum(axis=0)).max(), 0, 8)
 
+    def test_exc_deriv2(self):
+        # As test_rks.test_exc_deriv2 for the two spin densities of a radical
+        from pyscf.hessian import rks as rks_hess
+        from pyscf.hessian import uks as uks_hess
+        mol1 = gto.M(atom='O 0 0 0.1; H 0 .76 .58; H 0.1 -.8 .5; O 0 9 0.1; H .7 9.6 0', spin=1,
+                     basis='6-31g*', verbose=0)
+        natm = mol1.natm
+        for xc in ('lda,vwn', 'pbe', 'tpss'):
+            with self.subTest(xc=xc):
+                mf = dft.UKS(mol1, xc=xc)
+                mf.grids.atom_grid = (30, 110)
+                mf.kernel()
+                hobj = mf.Hessian()
+                mo_coeff, mo_occ = mf.mo_coeff, mf.mo_occ
+                dm0 = mf.make_rdm1()
+                diag = uks_hess._get_vxc_diag(hobj, mo_coeff, mo_occ, 2000)
+                pair = uks_hess._get_vxc_deriv2_dm(hobj, mo_coeff, mo_occ, 2000)
+                ref = numpy.zeros((natm,natm,3,3))
+                for ia, (p0, p1) in enumerate(mol1.aoslice_by_atom()[:,2:]):
+                    for s in range(2):
+                        ref[ia,ia] += numpy.einsum('xypq,pq->xy', diag[s][:,:,p0:p1], dm0[s][p0:p1]) * 2
+                    for ja in range(ia+1):
+                        ref[ia,ja] += (pair[0][ia,ja] + pair[1][ia,ja]) * 2
+                    for ja in range(ia):
+                        ref[ja,ia] = ref[ia,ja].T
+                for mem in (2000, 1e-3):
+                    e2, eg = rks_hess._get_exc_deriv2(hobj, mo_coeff, mo_occ, mem, grid_response=False)
+                    self.assertTrue(eg is None)
+                    self.assertAlmostEqual(abs(e2 - ref).max(), 0, 10)
+                e2g, eg = rks_hess._get_exc_deriv2(hobj, mo_coeff, mo_occ, 2000, grid_response=True)
+                self.assertAlmostEqual(abs(e2g - ref).max(), 0, 10)
+                eg0 = rks_hess._get_exc_deriv2_grid_response(hobj, mo_coeff, mo_occ, 2000, dms=dm0)
+                self.assertAlmostEqual(abs(eg - eg0).max(), 0, 12)
+
     def test_cphf_xc_lowrank(self):
         # The CPHF operator with the XC response from the factors of the dms
         # (vind_mo of the response function, either path) against the one from
