@@ -911,24 +911,42 @@ def _check_sgx_deriv(hessobj):
         raise NotImplementedError('sgx_deriv for the Hessian of %s: it is implemented for RKS and '
                                   'UKS without density fitting' % hessobj.base.__class__.__name__)
 
+# The least that the XC terms of a DFT Hessian take, MB: the blocks of
+# partial_hess_elec and make_h1 (hessian.rks, hessian.uks) are given 2000 MB
+# where less is left under max_memory, and the arrays beside a block's AO
+# values came to 20-30% more (2.4 and 2.6 GB over 11 GB of semi-direct ERIs:
+# UKS, a meta-GGA, 16 atoms with def2-TZVPD)
+XC_MIN_MEMORY = 2600
+
 @contextlib.contextmanager
 def _without_semi_direct(mf, nset):
     '''Release the semi-direct ERIs of the SCF's J/K (SCF.semi_direct), and
-    keep get_jk from storing them again for the duration, if the arrays of nset
-    perturbations that the Hessian keeps (H1 and the CPHF's density matrices and
-    responses, about five matrices each) do not fit under mf.max_memory beside
-    them. Its derivative integrals are other ones, and the many-density J/K of
-    the CPHF (_vhf._direct_s8_batch) does not read them; only its calls for few
-    dms do. The next SCF stores them again.'''
+    keep get_jk from storing them again for the duration, if what the Hessian
+    takes does not fit under mf.max_memory beside them: the arrays of nset
+    perturbations that it keeps (H1 and the CPHF's density matrices and
+    responses, about five matrices each) and, for DFT, the XC_MIN_MEMORY that
+    its XC terms take whatever is left. Its derivative integrals are other
+    ones, and the many-density J/K of the CPHF (_vhf._direct_s8_batch) does not
+    read them; only its calls for few dms do. The next SCF stores them again.'''
     nao = mf.mol.nao
     need = 5 * nset * nao**2 * 8e-6
-    if (not getattr(mf, 'semi_direct', False) or
-            lib.current_memory()[0] + need <= mf.max_memory):
+    if isinstance(mf, hf.KohnShamDFT):
+        need += XC_MIN_MEMORY
+    now = lib.current_memory()[0]
+    if not getattr(mf, 'semi_direct', False) or now + need <= mf.max_memory:
         yield
         return
+    held = 0
     for vhfopt in getattr(mf, '_opt', {}).values():
         if vhfopt is not None:
-            vhfopt.__dict__.pop('semi_direct_eri', None)
+            sd = vhfopt.__dict__.pop('semi_direct_eri', None)
+            if sd is not None:
+                held += sd.nbytes
+            sd = None
+    if held:
+        logger.info(mf, 'The semi-direct ERIs of the SCF (%d MB) are released for the Hessian, which '
+                    'takes %d MB or more: %d MB resident, max_memory %d MB',
+                    held / 1e6, need, now, mf.max_memory)
     with lib.temporary_env(mf, semi_direct=False):
         yield
 

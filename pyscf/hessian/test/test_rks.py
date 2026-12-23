@@ -529,6 +529,43 @@ class KnownValues(unittest.TestCase):
         self.assertIn('    CPHF cycle 0 after ', text[0.])
         self.assertAlmostEqual(abs(hess[0.] - hess[lib.logger.PROGRESS_AFTER]).max(), 0, 12)
 
+
+class SemiDirect(unittest.TestCase):
+    def test_release_for_hessian(self):
+        # The integrals that the SCF stores (SCF.semi_direct) stay through a
+        # Hessian only if what it takes fits under max_memory beside them. For
+        # DFT that counts what the XC terms take at the least.
+        from pyscf import scf
+        from pyscf.hessian import rhf as rhf_hess
+        mol = gto.M(atom='O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587', basis='sto-3g', verbose=0)
+        nset = 3 * mol.natm
+        margin = 300
+
+        def stored(mf):
+            return getattr(mf._opt.get(None), 'semi_direct_eri', None) is not None
+
+        for mf, xc_share in ((scf.RHF(mol), 0), (dft.RKS(mol, xc='pbe'), rhf_hess.XC_MIN_MEMORY)):
+            mf._is_mem_enough = lambda: False
+            mf.max_memory = lib.current_memory()[0] + 4000
+            mf.run()
+            self.assertTrue(mf.semi_direct and stored(mf))
+            # all of it fits: kept
+            mf.max_memory = lib.current_memory()[0] + xc_share + margin
+            with rhf_hess._without_semi_direct(mf, nset):
+                self.assertTrue(mf.semi_direct and stored(mf))
+            # the XC terms' share does not (DFT), or the Hessian's arrays (HF): released for
+            # the duration, and the next SCF stores them again
+            mf.max_memory = lib.current_memory()[0] + xc_share - margin
+            with rhf_hess._without_semi_direct(mf, nset):
+                self.assertFalse(mf.semi_direct or stored(mf))
+                mf.get_jk()
+                self.assertFalse(stored(mf))
+            self.assertTrue(mf.semi_direct)
+            self.assertFalse(stored(mf))
+            mf.max_memory = lib.current_memory()[0] + 4000
+            mf.get_jk()
+            self.assertTrue(stored(mf))
+
 if __name__ == "__main__":
     print("Full Tests for RKS Hessian")
     unittest.main()
