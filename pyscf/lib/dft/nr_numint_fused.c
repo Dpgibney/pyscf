@@ -1966,3 +1966,593 @@ void VXCfused_fxc_lowrank_uks(double *outa, double *outb, double *Aa, double *Ab
                      nao, ngrids, coords, ldc, screen_index, ao_loc,
                      atm, natm, bas, nbas, env, rcache, roffs);
 }
+
+/*
+ * VXCfused_fxc_lowrank and VXCfused_fxc_lowrank_uks with matrix products of
+ * each group of points in single precision (VXCfused_fxc_lowrank_s,
+ * VXCfused_fxc_lowrank_uks_s): about 9/10 of their time is in those products.
+ *
+ * The AO values of a group and TB[c] = ao[c] B are computed in double
+ * precision and rounded, as are the rows of A. TA[c] = ao[c] A[k] (and for GGA
+ * Z = A[k] TB[0]^T) are SGEMMs. The densities are the sums, in double
+ * precision, of the products of these rounded values, and the potentials come
+ * from them in double precision as in _fxc_lowrank. Their errors are those of
+ * a density with a rounding error of about 6e-8 of its terms on each point:
+ * of the AO values times the coefficients of A[k], which for a factor with
+ * large coefficients on nearly linearly dependent AOs are far more than the
+ * density that they sum to. The caller keeps such factors out
+ * (numint.single_precision_sets).
+ *
+ * The stacked product of _ao_mo_dot, the rows of v1[k] B of the group's AOs
+ * from its GEMM_NGRIDS points, is an SGEMM of the rounded potentials, AO
+ * values and TB for the AOs i with row_d[i] == 0, and a DGEMM of the values
+ * themselves for the others; both are added to the partial matrices in double
+ * precision. The rounding errors of the SGEMM, about 6e-8 of the products of
+ * one group, are independent between the AO rows: a transformation of the rows
+ * to orbitals with large coefficients, such as the virtual orbitals of a basis
+ * with diffuse functions, multiplies them by the size of the coefficients,
+ * where it cancels the values themselves. row_d is how the caller keeps the
+ * rows with large coefficients out of that (row_d = NULL: all rows by SGEMM).
+ *
+ * Factors A or B with a value beyond FXC_SINGLE_MAX (or not a number) are left
+ * to _fxc_lowrank. Potentials beyond it on a group are scaled into the range
+ * by a power of two, which their rounding does not see. The threads flush
+ * what is below the range of single precision (1e-38) to zero while they are
+ * in the kernel.
+ */
+#if defined(__SSE2__)
+#include <xmmintrin.h>
+#endif
+
+void sgemm_(const char*, const char*, const int*, const int*, const int*, const float*,
+            const float*, const int*, const float*, const int*, const float*, float*,
+            const int*);
+
+#define FXC_SINGLE_MAX  1e17
+
+static int _beyond_single(const double *x, size_t n)
+{
+        int beyond = 0;
+        size_t i;
+        for (i = 0; i < n; i++) {
+                beyond |= !(fabs(x[i]) < FXC_SINGLE_MAX);
+        }
+        return beyond;
+}
+
+// out[n,l] = src[i,l], rounded, for the n-th AO i of the group, src[nao,ncol]
+static void _gather_rows_s(float *out, double *src, int ncol, GemmGroup *g)
+{
+        const size_t Ncol = ncol;
+        size_t n, q;
+        int s;
+        for (s = 0; s < g->nseg; s++) {
+                double *pin = src + g->seg_ao[s] * Ncol;
+                n = g->seg_len[s] * Ncol;
+                for (q = 0; q < n; q++) {
+                        out[q] = (float)pin[q];
+                }
+                out += n;
+        }
+}
+
+// rho[k] = sum_o a[o,k] * b[o,k], the products and their sum in double precision
+static void _contract_mo_s(double *rho, const float *a, const float *b, int nocc, int ng)
+{
+        int o, k;
+        for (k = 0; k < ng; k++) {
+                rho[k] = (double)a[k] * b[k];
+        }
+        for (o = 1; o < nocc; o++) {
+                const float *pa = a + o * (size_t)ng;
+                const float *pb = b + o * (size_t)ng;
+                for (k = 0; k < ng; k++) {
+                        rho[k] += (double)pa[k] * pb[k];
+                }
+        }
+}
+
+/*
+ * _lowrank_rho for the rounded AO values aos, rows abuf of A and TB (tb):
+ * TA (ta) and Z (zbuf) by SGEMM, the densities rho from them in double
+ * precision.
+ */
+static void _lowrank_rho_s(double *rho, size_t ldrho, float *aos, float *abuf,
+                           float *ta, float *tb, float *zbuf, int nderiv,
+                           int ns, int ng, int r)
+{
+        const char TRANS_N = 'N';
+        const char TRANS_T = 'T';
+        const float S0 = 0;
+        const float S1 = 1;
+        const size_t Nr = r;
+        const int nta = nderiv == 2 ? 4 : 1;
+        double *prho;
+        const float *pa, *pb, *pa0, *pb0, *pao, *pz;
+        int c, i, l, q;
+        for (c = 0; c < nta; c++) {
+                sgemm_(&TRANS_N, &TRANS_T, &ng, &r, &ns, &S1,
+                       aos + c * (size_t)ns * ng, &ng, abuf, &r,
+                       &S0, ta + c * Nr * ng, &ng);
+        }
+        _contract_mo_s(rho, ta, tb, r, ng);
+        for (q = 0; q < ng; q++) {
+                rho[q] *= 2;
+        }
+        if (nderiv == 0) {
+                return;
+        }
+        if (nderiv == 1) {
+                // zbuf[n,q] = sum_l abuf[n,l] tb[0,l,q]
+                sgemm_(&TRANS_N, &TRANS_N, &ng, &ns, &r, &S1,
+                       tb, &ng, abuf, &r, &S0, zbuf, &ng);
+                for (c = 1; c < 4; c++) {
+                        prho = rho + c * ldrho;
+                        _contract_mo_s(prho, ta, tb + c * Nr * ng, r, ng);
+                        pao = aos + c * (size_t)ns * ng;
+                        for (i = 0; i < ns; i++) {
+                                pa = pao + i * (size_t)ng;
+                                pz = zbuf + i * (size_t)ng;
+                                for (q = 0; q < ng; q++) {
+                                        prho[q] += (double)pa[q] * pz[q];
+                                }
+                        }
+                        for (q = 0; q < ng; q++) {
+                                prho[q] *= 2;
+                        }
+                }
+                return;
+        }
+        for (c = 1; c < 4; c++) {
+                prho = rho + c * ldrho;
+                for (q = 0; q < ng; q++) {
+                        prho[q] = 0;
+                }
+                for (l = 0; l < r; l++) {
+                        pa = ta + (c * Nr + l) * ng;
+                        pb = tb + (c * Nr + l) * ng;
+                        pa0 = ta + l * (size_t)ng;
+                        pb0 = tb + l * (size_t)ng;
+                        for (q = 0; q < ng; q++) {
+                                prho[q] += (double)pa[q] * pb0[q] + (double)pa0[q] * pb[q];
+                        }
+                }
+                for (q = 0; q < ng; q++) {
+                        prho[q] *= 2;
+                }
+        }
+        prho = rho + 4 * ldrho;
+        for (q = 0; q < ng; q++) {
+                prho[q] = 0;
+        }
+        for (c = 1; c < 4; c++) {
+                for (l = 0; l < r; l++) {
+                        pa = ta + (c * Nr + l) * ng;
+                        pb = tb + (c * Nr + l) * ng;
+                        for (q = 0; q < ng; q++) {
+                                prho[q] += (double)pa[q] * pb[q];
+                        }
+                }
+        }
+}
+
+/*
+ * wvs[c*ng+q] = wv[c*ldwv+q] / scale rounded to single precision (c < nwv,
+ * q < ng) for the scale that is returned: 1, or the power of two that brings
+ * potentials beyond FXC_SINGLE_MAX into the range (the products with wvs are
+ * to be multiplied by it); 0, with nothing written, if all of wv is zero.
+ */
+static double _wv_to_single(float *wvs, const double *wv, size_t ldwv, int nwv, int ng)
+{
+        double big = 0;
+        int c, q, e, nan = 0;
+        for (c = 0; c < nwv; c++) {
+                const double *pw = wv + c * ldwv;
+                for (q = 0; q < ng; q++) {
+                        const double a = fabs(pw[q]);
+                        nan |= a != a;
+                        big = a > big ? a : big;
+                }
+        }
+        if (big == 0 && !nan) {
+                return 0;
+        }
+        // potentials that are not numbers or not finite are rounded as they
+        // are: the products are then not numbers either, as _ao_mo_dot's
+        double scale = 1;
+        if (!nan && !(big < FXC_SINGLE_MAX) && isfinite(big)) {
+                frexp(big, &e);
+                scale = ldexp(1., e);
+        }
+        const double inv = 1 / scale;
+        for (c = 0; c < nwv; c++) {
+                const double *pw = wv + c * ldwv;
+                float *ps = wvs + c * (size_t)ng;
+                for (q = 0; q < ng; q++) {
+                        ps[q] = (float)(pw[q] * inv);
+                }
+        }
+        return scale;
+}
+
+/*
+ * _ao_mo_shared and _ao_mo_dot for nr of the group's AOs, rows[m] their
+ * positions among its ns AOs and aoidx[m] their AO indices (the rows of vk):
+ * in double precision (_d: the values themselves, a DGEMM) and in single
+ * precision (_s: the rounded AO values ao, FQ and potential, an SGEMM). The
+ * potential is wvk[c*ng+q], and the product times scale is added to vk in
+ * double precision.
+ */
+#define DEF_AO_MO_ROWS(SUFFIX, REAL, GEMM) \
+static void _ao_mo_rows_shared##SUFFIX(REAL *bra, REAL *ket, const REAL *ao, const REAL *fq, \
+                                       const int *rows, int nr, int xctype, int nseg, \
+                                       int ns, int ng, int nq) \
+{ \
+        const size_t nk = nseg * ng; \
+        const REAL *src; \
+        REAL *dst; \
+        int m, p, q, x; \
+        for (m = 0; m < nr; m++) { \
+                src = ao + rows[m] * (size_t)ng; \
+                dst = bra + m * nk; \
+                for (q = 0; q < ng; q++) { \
+                        dst[q] = src[q]; \
+                } \
+                if (xctype == FUSED_MGGA) { \
+                        for (x = 1; x < 4; x++) { \
+                                src = ao + (x * (size_t)ns + rows[m]) * ng; \
+                                dst = bra + m * nk + (1+x) * ng; \
+                                for (q = 0; q < ng; q++) { \
+                                        dst[q] = src[q]; \
+                                } \
+                        } \
+                } \
+        } \
+        if (xctype != FUSED_LDA) { \
+                for (p = 0; p < nq; p++) { \
+                        src = fq + p * (size_t)ng; \
+                        dst = ket + p * nk + ng; \
+                        for (q = 0; q < ng; q++) { \
+                                dst[q] = src[q]; \
+                        } \
+                } \
+        } \
+} \
+ \
+static void _ao_mo_rows_dot##SUFFIX(double *vk, const REAL *wvk, const REAL *ao, const REAL *fq, \
+                                    REAL *ket, REAL *bra, REAL *vbuf, const int *rows, \
+                                    const int *aoidx, int nr, int xctype, int nseg, \
+                                    int ns, int ng, int nq, double scale) \
+{ \
+        const char TRANS_N = 'N'; \
+        const char TRANS_T = 'T'; \
+        const REAL R0 = 0; \
+        const REAL R1 = 1; \
+        const int ncomp = xctype == FUSED_LDA ? 1 : 4; \
+        const int nk = nseg * ng; \
+        const REAL *pw, *src, *pin; \
+        REAL *dst; \
+        double *pout; \
+        int c, m, p, q, x; \
+        /* ket[:,0] = sum_c wv[c] fq[c] */ \
+        for (p = 0; p < nq; p++) { \
+                dst = ket + p * (size_t)nk; \
+                src = fq + p * (size_t)ng; \
+                for (q = 0; q < ng; q++) { \
+                        dst[q] = src[q] * wvk[q]; \
+                } \
+                for (c = 1; c < ncomp; c++) { \
+                        src = fq + (c * (size_t)nq + p) * ng; \
+                        pw = wvk + c * (size_t)ng; \
+                        for (q = 0; q < ng; q++) { \
+                                dst[q] += src[q] * pw[q]; \
+                        } \
+                } \
+        } \
+        if (xctype != FUSED_LDA) { \
+                /* bra[:,1] = sum_c wv[c] ao[c] */ \
+                for (m = 0; m < nr; m++) { \
+                        dst = bra + m * (size_t)nk + ng; \
+                        src = ao + rows[m] * (size_t)ng; \
+                        for (q = 0; q < ng; q++) { \
+                                dst[q] = src[q] * wvk[q]; \
+                        } \
+                        for (c = 1; c < 4; c++) { \
+                                src = ao + (c * (size_t)ns + rows[m]) * ng; \
+                                pw = wvk + c * (size_t)ng; \
+                                for (q = 0; q < ng; q++) { \
+                                        dst[q] += src[q] * pw[q]; \
+                                } \
+                        } \
+                } \
+        } \
+        if (xctype == FUSED_MGGA) { \
+                /* ket[:,1+x] = wv[4] fq[x] */ \
+                pw = wvk + 4 * (size_t)ng; \
+                for (x = 1; x < 4; x++) { \
+                for (p = 0; p < nq; p++) { \
+                        dst = ket + p * (size_t)nk + (1+x) * ng; \
+                        src = fq + (x * (size_t)nq + p) * ng; \
+                        for (q = 0; q < ng; q++) { \
+                                dst[q] = src[q] * pw[q]; \
+                        } \
+                } } \
+        } \
+        /* vbuf[m,p] = sum_K bra[m,K] * ket[p,K], added to the rows of the AOs in vk */ \
+        GEMM(&TRANS_T, &TRANS_N, &nq, &nr, &nk, &R1, ket, &nk, \
+             bra, &nk, &R0, vbuf, &nq); \
+        for (m = 0; m < nr; m++) { \
+                pout = vk + aoidx[m] * (size_t)nq; \
+                pin = vbuf + m * (size_t)nq; \
+                for (p = 0; p < nq; p++) { \
+                        pout[p] += scale * pin[p]; \
+                } \
+        } \
+}
+
+DEF_AO_MO_ROWS(_d, double, dgemm_)
+DEF_AO_MO_ROWS(_s, float, sgemm_)
+
+static void _fxc_lowrank_s(int nspin, double **out, double **A, double **B, int *r, int nset,
+                           uint8_t *row_d, double *fxc, int ldfxc, double *weight, int nderiv,
+                           int nao, int ngrids, double *coords, int ldc,
+                           uint8_t *screen_index, int *ao_loc,
+                           int *atm, int natm, int *bas, int nbas, double *env,
+                           double *rcache, int64_t *roffs)
+{
+        const int xctype = nderiv;
+        const int nrho = nderiv == 0 ? 1 : (nderiv == 1 ? 4 : 5);
+        const int nvar = nrho * nspin;
+        const int deriv = nderiv == 0 ? 0 : 1;
+        const int ncomp = deriv == 0 ? 1 : 4;
+        const int nta = nderiv == 2 ? 4 : 1;
+        const int nseg = xctype == FUSED_LDA ? 1 : (xctype == FUSED_GGA ? 2 : 5);
+        const int nblk = (ngrids + BLKSIZE - 1) / BLKSIZE;
+        const int ngroup = (nblk + GEMM_NBLK - 1) / GEMM_NBLK;
+        const int max_nao = _gemm_max_group_aos(screen_index, ngrids, nbas, ao_loc);
+        const int nstream = _slot_nstreams(ngroup);
+        const size_t nrow = (size_t)nset * nao;  // the rows of out[s]
+        // a partial matrix holds out[0] and then out[1], from voff[s]
+        size_t nvq[2], voff[2], rsum = 0, rmax = 0;
+        int i, beyond = 0;
+        for (i = 0; i < nspin; i++) {
+                nvq[i] = (size_t)nao * r[i];
+                voff[i] = nrow * rsum;
+                rsum += r[i];
+                rmax = MAX(rmax, (size_t)r[i]);
+                beyond |= _beyond_single(B[i], nvq[i]);
+                beyond |= _beyond_single(A[i], nvq[i] * nset);
+        }
+        if (beyond) {
+                _fxc_lowrank(nspin, out, A, B, r, nset, fxc, ldfxc, weight, nderiv,
+                             nao, ngrids, coords, ldc, screen_index, ao_loc,
+                             atm, natm, bas, nbas, env, rcache, roffs);
+                return;
+        }
+        const size_t vsize = nrow * rsum;
+        if (max_nao > 0 && nset > 0 && rsum > 0) {
+        SlotStreams st;
+        _slot_streams_init(&st, ngroup, nstream);
+        double **vparts = _slot_parts_alloc(nstream, vsize);
+#pragma omp parallel
+{
+        const char TRANS_N = 'N';
+        const char TRANS_T = 'T';
+        const double D0 = 0;
+        const double D1 = 1;
+#if defined(__SSE2__)
+        // flush-to-zero and denormals-are-zero, for this thread while it is here
+        const unsigned int csr = _mm_getcsr();
+        _mm_setcsr(csr | 0x8040);
+#endif
+        GemmGroup g;
+        _gemm_group_init(&g, nbas);
+        char *skip = malloc(sizeof(char) * nstream);
+        // in double precision: the AO values of a group, the rows of B of one
+        // spin, the densities and potentials of a set, TB[s][c] = FQ[c] and
+        // the kets of each spin, and the bra [ns,K] and the product [ns,r] of
+        // the rows of row_d
+        double *aobuf = malloc(sizeof(double) * (max_nao * (GEMM_NGRIDS*(ncomp+nseg) + rmax*2)
+                                                 + GEMM_NGRIDS * (rsum * (ncomp+nseg) + nvar * 2)));
+        double *bbuf = aobuf + (size_t)max_nao * GEMM_NGRIDS * ncomp;
+        double *bra_d = bbuf + max_nao * rmax;
+        double *vbuf_d = bra_d + (size_t)max_nao * GEMM_NGRIDS * nseg;
+        double *rho = vbuf_d + max_nao * rmax;  // [nvar,ng]
+        double *wv = rho + GEMM_NGRIDS * nvar;  // [nvar,ng]
+        double *tbd[2], *ket_d[2];
+        tbd[0] = wv + GEMM_NGRIDS * nvar;
+        tbd[1] = tbd[0] + (size_t)r[0] * GEMM_NGRIDS * ncomp;
+        ket_d[0] = tbd[0] + rsum * GEMM_NGRIDS * ncomp;
+        ket_d[1] = ket_d[0] + (size_t)r[0] * GEMM_NGRIDS * nseg;
+        // rounded: the AO values, the rows of A[k] of one spin, Z (GGA), the
+        // bra and the product of the other rows, TB[s][c] and the kets of
+        // each spin, TA and the potential of one spin
+        float *aos = malloc(sizeof(float) * (max_nao * (GEMM_NGRIDS*(ncomp+1+nseg) + rmax*2)
+                                             + GEMM_NGRIDS * (rsum * (ncomp+nseg)
+                                                              + rmax * nta + nrho)));
+        float *abuf = aos + (size_t)max_nao * GEMM_NGRIDS * ncomp;
+        float *zbuf = abuf + max_nao * rmax;
+        float *bra_s = zbuf + (size_t)max_nao * GEMM_NGRIDS;
+        float *vbuf_s = bra_s + (size_t)max_nao * GEMM_NGRIDS * nseg;
+        float *tb[2], *ket_s[2];
+        tb[0] = vbuf_s + max_nao * rmax;
+        tb[1] = tb[0] + (size_t)r[0] * GEMM_NGRIDS * ncomp;
+        ket_s[0] = tb[0] + rsum * GEMM_NGRIDS * ncomp;
+        ket_s[1] = ket_s[0] + (size_t)r[0] * GEMM_NGRIDS * nseg;
+        float *ta = ket_s[0] + rsum * GEMM_NGRIDS * nseg;
+        float *wvs = ta + rmax * GEMM_NGRIDS * nta;
+        // the group's AOs by the precision of their rows: positions among
+        // its AOs and AO indices
+        int *rows_s = malloc(sizeof(int) * max_nao * 4);
+        int *rows_d = rows_s + max_nao;
+        int *aoidx_s = rows_d + max_nao;
+        int *aoidx_d = aoidx_s + max_nao;
+        int nr_s, nr_d, iao;
+        double *work = malloc(sizeof(double) * EVAL_WORK(4));
+        int igroup, blk0, blk1, ig0, ng, ns, k, c, q, s, slot, stream;
+        size_t n, m;
+        double *vpriv, *prho, *pwv;
+        double scale;
+// the deterministic dynamic schedule of _slot_take: out is reproducible for a
+// given number of threads
+        stream = -1;
+        while ((slot = _slot_take(&st, &stream, skip)) >= 0) {
+        vpriv = _slot_part(&st, vparts, stream, slot, vsize);
+        for (igroup = slot * SLOT_GROUPS;
+             igroup < MIN((slot+1) * SLOT_GROUPS, ngroup); igroup++) {
+                blk0 = igroup * GEMM_NBLK;
+                blk1 = MIN(blk0 + GEMM_NBLK, nblk);
+                ig0 = blk0 * BLKSIZE;
+                ng = MIN(blk1 * BLKSIZE, ngrids) - ig0;
+                _gemm_group_shells(&g, screen_index, blk0, blk1, nbas, ao_loc);
+                ns = g.nao;
+                if (ns == 0) {
+                        continue;
+                }
+                _eval_group(aobuf, deriv, &g, ng, coords, ldc, blk0, rcache, roffs,
+                            nbas, atm, bas, env, work);
+                n = (size_t)ncomp * ns * ng;
+                for (m = 0; m < n; m++) {
+                        aos[m] = (float)aobuf[m];
+                }
+                nr_s = nr_d = 0;
+                q = 0;
+                for (s = 0; s < g.nseg; s++) {
+                        for (iao = g.seg_ao[s]; iao < g.seg_ao[s] + g.seg_len[s]; iao++, q++) {
+                                if (row_d != NULL && row_d[iao]) {
+                                        rows_d[nr_d] = q;
+                                        aoidx_d[nr_d++] = iao;
+                                } else {
+                                        rows_s[nr_s] = q;
+                                        aoidx_s[nr_s++] = iao;
+                                }
+                        }
+                }
+                for (s = 0; s < nspin; s++) {
+                        if (r[s] == 0) {
+                                continue;
+                        }
+                        _gather_rows(bbuf, B[s], r[s], &g);
+                        // tbd[s][c,l,q] = sum_n aobuf[c,n,q] * bbuf[n,l], and rounded
+                        for (c = 0; c < ncomp; c++) {
+                                dgemm_(&TRANS_N, &TRANS_T, &ng, r + s, &ns, &D1,
+                                       aobuf + c * (size_t)ns * ng, &ng, bbuf, r + s,
+                                       &D0, tbd[s] + c * (size_t)r[s] * ng, &ng);
+                        }
+                        n = (size_t)ncomp * r[s] * ng;
+                        for (m = 0; m < n; m++) {
+                                tb[s][m] = (float)tbd[s][m];
+                        }
+                        if (nr_s > 0) {
+                                _ao_mo_rows_shared_s(bra_s, ket_s[s], aos, tb[s], rows_s, nr_s,
+                                                     xctype, nseg, ns, ng, r[s]);
+                        }
+                        if (nr_d > 0) {
+                                _ao_mo_rows_shared_d(bra_d, ket_d[s], aobuf, tbd[s], rows_d, nr_d,
+                                                     xctype, nseg, ns, ng, r[s]);
+                        }
+                }
+                for (k = 0; k < nset; k++) {
+                        for (s = 0; s < nspin; s++) {
+                                prho = rho + s * nrho * ng;
+                                if (r[s] == 0) {
+                                        for (q = 0; q < nrho * ng; q++) {
+                                                prho[q] = 0;
+                                        }
+                                        continue;
+                                }
+                                _gather_rows_s(abuf, A[s] + k * nvq[s], r[s], &g);
+                                _lowrank_rho_s(prho, ng, aos, abuf, ta, tb[s], zbuf, nderiv,
+                                               ns, ng, r[s]);
+                        }
+                        _fxc_wv_points(wv, ng, rho, ng, fxc + ig0, ldfxc, weight + ig0,
+                                       nvar, ng, nspin == 2);
+                        for (s = 0; s < nspin; s++) {
+                                pwv = wv + s * nrho * ng;
+                                if (xctype != FUSED_LDA) {
+                                        for (q = 0; q < ng; q++) {
+                                                pwv[q] *= .5;
+                                        }
+                                }
+                                if (xctype == FUSED_MGGA) {
+                                        for (q = 0; q < ng; q++) {
+                                                pwv[4*ng+q] *= .5;
+                                        }
+                                }
+                                if (r[s] == 0) {
+                                        continue;
+                                }
+                                scale = nr_s > 0 ? _wv_to_single(wvs, pwv, ng, nrho, ng) : 1;
+                                if (scale == 0) {
+                                        // no potential on the group
+                                        continue;
+                                }
+                                if (nr_s > 0) {
+                                        _ao_mo_rows_dot_s(vpriv + voff[s] + k * nvq[s], wvs,
+                                                          aos, tb[s], ket_s[s], bra_s, vbuf_s,
+                                                          rows_s, aoidx_s, nr_s, xctype, nseg,
+                                                          ns, ng, r[s], scale);
+                                }
+                                if (nr_d > 0) {
+                                        _ao_mo_rows_dot_d(vpriv + voff[s] + k * nvq[s], pwv,
+                                                          aobuf, tbd[s], ket_d[s], bra_d, vbuf_d,
+                                                          rows_d, aoidx_d, nr_d, xctype, nseg,
+                                                          ns, ng, r[s], 1.);
+                                }
+                        }
+                }
+        }
+        _slot_release(&st, stream);
+        }
+#pragma omp barrier
+#pragma omp for schedule(static)
+        for (i = 0; i < nspin * nrow; i++) {
+                s = i >= nrow;
+                k = i - s * nrow;
+                _slot_streams_add(out[s] + k * (size_t)r[s], vparts, nstream,
+                                  voff[s] + k * (size_t)r[s], r[s]);
+        }
+        _gemm_group_free(&g);
+        free(skip);
+        free(aobuf);
+        free(aos);
+        free(rows_s);
+        free(work);
+#if defined(__SSE2__)
+        _mm_setcsr(csr);
+#endif
+}
+        _slot_parts_free(vparts, nstream);
+        _slot_streams_free(&st);
+        }
+}
+
+void VXCfused_fxc_lowrank_s(double *out, double *A, double *B, int nset, int r,
+                            uint8_t *row_d, double *fxc, int ldfxc, double *weight, int nderiv,
+                            int nao, int ngrids, double *coords, int ldc,
+                            uint8_t *screen_index, int *ao_loc,
+                            int *atm, int natm, int *bas, int nbas, double *env,
+                            double *rcache, int64_t *roffs)
+{
+        _fxc_lowrank_s(1, &out, &A, &B, &r, nset, row_d, fxc, ldfxc, weight, nderiv,
+                       nao, ngrids, coords, ldc, screen_index, ao_loc,
+                       atm, natm, bas, nbas, env, rcache, roffs);
+}
+
+void VXCfused_fxc_lowrank_uks_s(double *outa, double *outb, double *Aa, double *Ab,
+                                double *Ba, double *Bb, int nset, int ra, int rb,
+                                uint8_t *row_d, double *fxc, int ldfxc, double *weight,
+                                int nderiv,
+                                int nao, int ngrids, double *coords, int ldc,
+                                uint8_t *screen_index, int *ao_loc,
+                                int *atm, int natm, int *bas, int nbas, double *env,
+                                double *rcache, int64_t *roffs)
+{
+        double *out[2] = {outa, outb};
+        double *A[2] = {Aa, Ab};
+        double *B[2] = {Ba, Bb};
+        int r[2] = {ra, rb};
+        _fxc_lowrank_s(2, out, A, B, r, nset, row_d, fxc, ldfxc, weight, nderiv,
+                       nao, ngrids, coords, ldc, screen_index, ao_loc,
+                       atm, natm, bas, nbas, env, rcache, roffs);
+}

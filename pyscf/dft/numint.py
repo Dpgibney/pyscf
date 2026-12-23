@@ -43,6 +43,14 @@ from pyscf import __config__
 libdft = lib.load_library('libdft')
 # Grid blocks per GEMM group of the sparse and fused kernels (GEMM_NBLK in nr_numint_gemm.h)
 GEMM_NBLK = libdft.VXCfused_gemm_nblk()
+# The bound of single_precision_rows on what the transformation to orbitals
+# makes of the rounding errors of the single-precision XC kernel products
+FXC_SINGLE_AMPLIFICATION = getattr(__config__, 'dft_numint_fxc_single_amplification', 16)
+# single_precision_sets: the AO coefficients of a density's factor may be this
+# many times FXC_SINGLE_AMPLIFICATION times its orbital coefficients. Their
+# rounding weighs a third of that of the products (measured: errors of
+# 0.7 eps times the one ratio and 2.2 eps times the other, eps = 6e-8).
+FXC_SINGLE_VECTOR_FACTOR = getattr(__config__, 'dft_numint_fxc_single_vector_factor', 3)
 # Partial matrices per thread of the kernels that sum the products of the groups
 # (STREAMS_PER_THREAD in nr_numint_gemm.h)
 STREAMS_PER_THREAD = libdft.VXCfused_streams_per_thread()
@@ -1041,6 +1049,102 @@ def _rho1_preferred(rho1_rho2_ratio, xctype):
     else:
         return rho1_rho2_ratio < 1
 
+def single_precision_rows(P, amplification=None):
+    '''The AO rows of v1 Q that rks_fxc_mo and uks_fxc_mo are to keep in
+    double precision with their keyword single: uint8 [nao], 1 for those
+    rows, for the orbitals P [nao,nmo] that v1 Q is transformed with
+    (out = P^T v1 Q; a list of P for the spins).
+
+    The rounding errors of the single-precision products are independent
+    between the AO rows, about 6e-8 of each row's products. The transformation
+    multiplies the error of row i by the row P[i], whose squared norm is 1 in
+    an orthonormal basis and (S^-1)_ii for all the orbitals of an SCF: with
+    nearly linearly dependent AOs (diffuse functions) it is large for the rows
+    of those AOs, while the values themselves cancel between them. The rows
+    of the largest norms are kept in double precision, as many as it takes
+    for the mean squared norm of the others to be at most amplification^2
+    (FXC_SINGLE_AMPLIFICATION by default): this part of the error of out is
+    then at most about amplification times that of an orthonormal basis. The
+    other part comes from the rounded factors of the densities:
+    single_precision_sets.'''
+    if amplification is None:
+        amplification = FXC_SINGLE_AMPLIFICATION
+    Ps = P if isinstance(P, (list, tuple)) else [P]
+    a2 = sum((numpy.asarray(p)**2).sum(axis=1) for p in Ps) / len(Ps)
+    order = numpy.argsort(a2)
+    ok = numpy.cumsum(a2[order]) <= amplification**2 * numpy.arange(1, a2.size + 1)
+    nsingle = numpy.nonzero(ok)[0].max() + 1 if ok.any() else 0
+    rows = numpy.ones(a2.size, dtype=numpy.uint8)
+    rows[order[:nsingle]] = 0
+    return rows
+
+
+def single_precision_sets(A, X, amplification=None):
+    '''The densities that rks_fxc_mo and uks_fxc_mo are to take with their
+    keyword single (as single_sets): bool [nset], for the factors A[k]
+    [nao,nocc] = P X[k] of the orbital coefficients X[k] [nmo,nocc] (lists of
+    A and X for the spins).
+
+    The kernel rounds A. The density of A[k] B^T is in error by about 6e-8 of
+    what the AO coefficients A[k] are, where its own size is that of X[k]:
+    with nearly linearly dependent AOs the coefficients of a vector on them
+    are large and cancel in the density, but their rounding errors do not, and
+    this error is the same on every point, so that the sum over the points
+    does not average it. A density is taken in single precision if the norm
+    of A[k] is at most FXC_SINGLE_VECTOR_FACTOR * amplification
+    (FXC_SINGLE_AMPLIFICATION by default) times that of X[k]: the error of
+    its response is then within about that of single_precision_rows. The
+    solutions of the CPHF equations of a molecule in a basis with diffuse
+    functions are at 2 to 15, the trial vectors of the last cycles of their
+    solver at 20 to 50, a few beyond.'''
+    if amplification is None:
+        amplification = FXC_SINGLE_AMPLIFICATION
+    def norm2(v):
+        v = v if isinstance(v, (list, tuple)) else [v]
+        v = [numpy.asarray(x).reshape(len(x), -1) for x in v]
+        return sum(numpy.einsum('ki,ki->k', x, x) for x in v)
+    return norm2(A) <= (FXC_SINGLE_VECTOR_FACTOR * amplification)**2 * norm2(X)
+
+
+def _single_order(single, single_sets, nset):
+    '''(order, nsingle) for the keywords single and single_sets of rks_fxc_mo
+    / uks_fxc_mo: the densities in the order in which the kernels take them,
+    those in single precision first (None: as they are), and their count.'''
+    if single is None or single is False:
+        return None, 0
+    if single_sets is None:
+        return None, nset
+    sets = numpy.asarray(single_sets, dtype=bool)
+    assert sets.shape == (nset,)
+    nsingle = int(numpy.count_nonzero(sets))
+    if nsingle == 0 or nsingle == nset:
+        return None, nsingle
+    return numpy.argsort(~sets, kind='stable'), nsingle
+
+
+def _single_parts(k0, k1, nsingle):
+    '''The densities [k0,k1) of _single_order's order by their precision:
+    (j0, j1, whether in single precision) of each part'''
+    if k0 < nsingle < k1:
+        return (k0, nsingle, True), (nsingle, k1, False)
+    return ((k0, k1, k1 <= nsingle),)
+
+
+def _single_kernel(single, nao, kernel, kernel_s):
+    '''(kernel, extra arguments) of rks_fxc_mo / uks_fxc_mo for their keyword
+    single: the kernel in double precision for False or None; kernel_s with
+    all AO rows of its last product in single precision for True; kernel_s
+    with the rows i of single[i] != 0 in double precision for an array
+    [nao] (single_precision_rows).'''
+    if single is None or single is False:
+        return kernel, ()
+    if single is True:
+        return kernel_s, (ctypes.c_void_p(),)
+    rows = numpy.ascontiguousarray(single, dtype=numpy.uint8)
+    assert rows.shape == (nao,)
+    return kernel_s, (rows.ctypes.data_as(ctypes.c_void_p),)
+
+
 class _FusedXC:
     '''The XC integrations of nr_rks, nr_uks, the fxc contractions and
     cache_xc_kernel over the blocks of NumInt.block_loop, with kernels that
@@ -1407,13 +1511,23 @@ class _FusedXC:
         cost_lr = (nset * (c_rho*r + c_v*nq) + npass * c_pass*nq) * ns.sum()
         return w_lr * cost_lr < cost_dm
 
-    def rks_fxc_mo(self, ni, xctype, fxc, A, B, P, Q, out, one_pass=None, progress=None):
+    def rks_fxc_mo(self, ni, xctype, fxc, A, B, P, Q, out, one_pass=None, progress=None,
+                   single=False, single_sets=None):
         '''out[k] += P^T v1[k] Q for the XC responses v1[k] that nr_rks_fxc
         computes with the kernel fxc for the symmetric dms A[k] B^T + B A[k]^T.
         Where Q is B (one_pass=None) one kernel takes the densities, potentials
         and v1 Q of each group of points (VXCfused_fxc_lowrank); otherwise
         rho_lowrank, _fxc_wv and dot_ao_mo do in turn on blocks of points.
-        progress: a lib.logger.Progress of the nset densities.'''
+        progress: a lib.logger.Progress of the nset densities.
+        single: matrix products of that one kernel in single precision
+        (VXCfused_fxc_lowrank_s; the densities, the potentials and the sums
+        over the groups of points stay in double precision). True: all of
+        them; an array [nao], as single_precision_rows(P) makes it: the rows
+        i of v1 Q with single[i] != 0 in double precision, which bounds what
+        the transformation with P makes of the rounding errors.
+        single_sets: bool [nset], as single_precision_sets makes it: the
+        densities that single applies to (None: all); the others go through
+        the kernel in double precision.'''
         nset = len(A)
         nq = Q.shape[1]
         nrho = _FUSED_NRHO[xctype]
@@ -1431,15 +1545,24 @@ class _FusedXC:
             A = numpy.asarray(A, dtype=numpy.double, order='C')
             B = numpy.asarray(B, dtype=numpy.double, order='C')
             weights = numpy.asarray(self.grids.weights, dtype=numpy.double, order='C')
+            fn_d = libdft.VXCfused_fxc_lowrank
+            fn_s, rows = _single_kernel(single, self.nao, fn_d, libdft.VXCfused_fxc_lowrank_s)
+            order, nsingle = _single_order(single, single_sets, nset)
+            if order is not None:
+                A = numpy.asarray(A[order], order='C')
             for k0, k1 in chunks:
-                vq = numpy.zeros((k1-k0, self.nao, nq))
-                libdft.VXCfused_fxc_lowrank(
-                    vq.ctypes.data_as(ctypes.c_void_p), A[k0:k1].ctypes.data_as(ctypes.c_void_p),
-                    B.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(k1-k0), ctypes.c_int(nq),
-                    fxc.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(fxc.shape[2]),
-                    weights.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(_FUSED_XCTYPE[xctype]),
-                    *self._args(0, ngrids, 0 if xctype == 'LDA' else 1))
-                out[k0:k1] += lib.einsum('pa,kpi->kai', P, vq)
+                for j0, j1, in_single in _single_parts(k0, k1, nsingle):
+                    fn, extra = (fn_s, rows) if in_single else (fn_d, ())
+                    vq = numpy.zeros((j1-j0, self.nao, nq))
+                    fn(vq.ctypes.data_as(ctypes.c_void_p),
+                       A[j0:j1].ctypes.data_as(ctypes.c_void_p),
+                       B.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(j1-j0), ctypes.c_int(nq),
+                       *extra, fxc.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(fxc.shape[2]),
+                       weights.ctypes.data_as(ctypes.c_void_p),
+                       ctypes.c_int(_FUSED_XCTYPE[xctype]),
+                       *self._args(0, ngrids, 0 if xctype == 'LDA' else 1))
+                    dest = slice(j0, j1) if order is None else order[j0:j1]
+                    out[dest] += lib.einsum('pa,kpi->kai', P, vq)
             return out
         for k0, k1 in chunks:
             n = k1 - k0
@@ -1458,13 +1581,16 @@ class _FusedXC:
             out[k0:k1] += lib.einsum('pa,kpi->kai', P, vq)
         return out
 
-    def uks_fxc_mo(self, ni, xctype, fxc, A, B, P, Q, out, progress=None):
+    def uks_fxc_mo(self, ni, xctype, fxc, A, B, P, Q, out, progress=None, single=False,
+                   single_sets=None):
         '''rks_fxc_mo for UKS: out[s][k] += P[s]^T v1[s][k] Q[s] (s = alpha,
         beta) for the XC responses v1 that nr_uks_fxc computes with the kernel
         fxc (cache_xc_kernel with spin=1) for the symmetric spin dms
         A[s][k] B[s]^T + B[s] A[s][k]^T. Q must be B: one kernel takes the
         densities, potentials and v1 Q of each group of points for both spins
-        (VXCfused_fxc_lowrank_uks).'''
+        (VXCfused_fxc_lowrank_uks; with single its matrix products in single
+        precision, VXCfused_fxc_lowrank_uks_s, for the densities of
+        single_sets, as rks_fxc_mo's).'''
         A = [numpy.asarray(a, dtype=numpy.double, order='C') for a in A]
         B = [numpy.asarray(b, dtype=numpy.double, order='C') for b in B]
         assert all(q.shape == b.shape for q, b in zip(Q, B))
@@ -1478,19 +1604,26 @@ class _FusedXC:
         if progress is not None:
             # a lib.logger.Progress of the nset densities
             chunks = progress.ranges(chunks)
+        fn_d = libdft.VXCfused_fxc_lowrank_uks
+        fn_s, rows = _single_kernel(single, self.nao, fn_d, libdft.VXCfused_fxc_lowrank_uks_s)
+        order, nsingle = _single_order(single, single_sets, nset)
+        if order is not None:
+            A = [numpy.asarray(a[order], order='C') for a in A]
         for k0, k1 in chunks:
-            vq = [numpy.zeros((k1-k0, self.nao, n)) for n in nq]
-            libdft.VXCfused_fxc_lowrank_uks(
-                vq[0].ctypes.data_as(ctypes.c_void_p), vq[1].ctypes.data_as(ctypes.c_void_p),
-                A[0][k0:k1].ctypes.data_as(ctypes.c_void_p),
-                A[1][k0:k1].ctypes.data_as(ctypes.c_void_p),
-                B[0].ctypes.data_as(ctypes.c_void_p), B[1].ctypes.data_as(ctypes.c_void_p),
-                ctypes.c_int(k1-k0), ctypes.c_int(nq[0]), ctypes.c_int(nq[1]),
-                fxc.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(fxc.shape[-1]),
-                weights.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(_FUSED_XCTYPE[xctype]),
-                *self._args(0, ngrids, 0 if xctype == 'LDA' else 1))
-            for s in range(2):
-                out[s][k0:k1] += lib.einsum('pa,kpi->kai', P[s], vq[s])
+            for j0, j1, in_single in _single_parts(k0, k1, nsingle):
+                fn, extra = (fn_s, rows) if in_single else (fn_d, ())
+                vq = [numpy.zeros((j1-j0, self.nao, n)) for n in nq]
+                fn(vq[0].ctypes.data_as(ctypes.c_void_p), vq[1].ctypes.data_as(ctypes.c_void_p),
+                   A[0][j0:j1].ctypes.data_as(ctypes.c_void_p),
+                   A[1][j0:j1].ctypes.data_as(ctypes.c_void_p),
+                   B[0].ctypes.data_as(ctypes.c_void_p), B[1].ctypes.data_as(ctypes.c_void_p),
+                   ctypes.c_int(j1-j0), ctypes.c_int(nq[0]), ctypes.c_int(nq[1]), *extra,
+                   fxc.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(fxc.shape[-1]),
+                   weights.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(_FUSED_XCTYPE[xctype]),
+                   *self._args(0, ngrids, 0 if xctype == 'LDA' else 1))
+                dest = slice(j0, j1) if order is None else order[j0:j1]
+                for s in range(2):
+                    out[s][dest] += lib.einsum('pa,kpi->kai', P[s], vq[s])
         return out
 
     def nr_rks(self, ni, xc_code, xctype, dms, hermi, nelec, excsum, vmat):

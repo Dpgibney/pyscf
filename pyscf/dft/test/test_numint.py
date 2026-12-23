@@ -430,6 +430,135 @@ class KnownValues(unittest.TestCase):
                                      mocc, mo, mocc, out, one_pass=one_pass)
                     self.assertAlmostEqual(abs(out - ref).max() / abs(ref).max(), 0, 13)
 
+    def test_fxc_lowrank_single(self):
+        # rks_fxc_mo and uks_fxc_mo with their matrix products in single precision (single): against
+        # double precision for all AO rows rounded, for none, and for those that
+        # single_precision_rows leaves; factors and potentials beyond the range of single precision
+        import copy
+        numpy.random.seed(8)
+        nao = mol.nao_nr()
+        grids = mf.grids
+        mo = numpy.linalg.qr(numpy.random.random((nao,nao)))[0]
+        occ = numpy.zeros(nao)
+        occ[:6] = 2
+        mocc = numpy.asarray(mo[:,:6], order='C')
+        a = lib.einsum('pa,kai->kpi', mo, numpy.random.random((9,nao,6)) - .5)
+        ni = numint.NumInt()
+        some = numpy.zeros(nao, dtype=numpy.uint8)
+        some[::3] = 1
+        for xc in ('lda,vwn', 'pbe', 'r2scan'):
+            xctype = ni._xc_type(xc)
+            fxc = ni.cache_xc_kernel(mol, grids, xc, mo, occ)[2]
+            fused = numint._fused_xc(ni, mol, grids, nao, xctype, 2000, (mo,), match_block_loop=False)
+            def run(single, a=a, fused=fused):
+                out = numpy.zeros((len(a), nao, 6))
+                fused.rks_fxc_mo(ni, xctype, fxc, a, mocc, mo, mocc, out, single=single)
+                return out
+            ref = run(None)
+            scale = abs(ref).max()
+            # all rows by SGEMM, a third of them by DGEMM, all by DGEMM (the densities alone from
+            # rounded values)
+            err = [abs(run(single) - ref).max() / scale
+                   for single in (True, some, numpy.ones(nao, dtype=numpy.uint8))]
+            self.assertTrue(all(0 < e < 2e-6 for e in err), err)
+            self.assertLess(err[2], 3e-7)
+            # single_sets: the densities that single applies to; the others by the kernel in
+            # double precision
+            def run_sets(sets):
+                out = numpy.zeros((len(a), nao, 6))
+                fused.rks_fxc_mo(ni, xctype, fxc, a, mocc, mo, mocc, out, single=some,
+                                 single_sets=sets)
+                return out
+            sets = numpy.arange(len(a)) % 3 != 1
+            out = run_sets(sets)
+            self.assertAlmostEqual(abs(out[~sets] - ref[~sets]).max() / scale, 0, 13)
+            self.assertAlmostEqual(abs(out[sets] - run(some)[sets]).max() / scale, 0, 13)
+            self.assertAlmostEqual(abs(run_sets(sets & False) - ref).max() / scale, 0, 13)
+            self.assertAlmostEqual(abs(run_sets(sets | True) - run(some)).max() / scale, 0, 13)
+            # a factor beyond the range: the kernel in double precision
+            big = a.copy()
+            big[0,0,0] = 1e20
+            self.assertEqual(abs(run(True, big) - run(None, big)).max(), 0)
+            # potentials beyond the range are scaled into it (weights of 1e30)
+            heavy = copy.copy(grids)
+            heavy.weights = grids.weights * 1e30
+            fused1 = numint._fused_xc(ni, mol, heavy, nao, xctype, 2000, (mo,), match_block_loop=False)
+            self.assertAlmostEqual(abs(run(True, fused=fused1) * 1e-30 - ref).max() / scale, 0, 5)
+            self.assertLess(abs(run(True, fused=fused1) - run(None, fused=fused1)).max() / (scale * 1e30),
+                            2e-6)
+
+        # both spins: the kernel of nr_uks_fxc
+        mo_u = (mo, numpy.linalg.qr(numpy.random.random((nao,nao)))[0])
+        occ_u = numpy.zeros((2,nao))
+        occ_u[0,:6] = 1
+        occ_u[1,:5] = 1
+        mocc_u = [numpy.asarray(mo_u[0][:,:6], order='C'), numpy.asarray(mo_u[1][:,:5], order='C')]
+        a_u = [lib.einsum('pa,kai->kpi', mo_u[s], numpy.random.random((9,nao,mocc_u[s].shape[1])) - .5)
+               for s in range(2)]
+        for xc in ('lda,vwn', 'pbe', 'r2scan'):
+            xctype = ni._xc_type(xc)
+            fxc = ni.cache_xc_kernel(mol, grids, xc, mo_u, occ_u, spin=1)[2]
+            fused = numint._fused_xc_mo(ni, mol, grids, xctype, 2000, spin=1)
+            def run_u(single):
+                out = [numpy.zeros((9, nao, m.shape[1])) for m in mocc_u]
+                fused.uks_fxc_mo(ni, xctype, fxc, a_u, mocc_u, mo_u, mocc_u, out, single=single)
+                return numpy.concatenate(out, axis=2)
+            ref = run_u(None)
+            for single in (True, some):
+                err = abs(run_u(single) - ref).max() / abs(ref).max()
+                self.assertTrue(0 < err < 2e-6, err)
+            sets = numpy.arange(9) % 3 != 1
+            out = [numpy.zeros((9, nao, m.shape[1])) for m in mocc_u]
+            fused.uks_fxc_mo(ni, xctype, fxc, a_u, mocc_u, mo_u, mocc_u, out, single=some,
+                             single_sets=sets)
+            out = numpy.concatenate(out, axis=2)
+            self.assertAlmostEqual(abs(out[~sets] - ref[~sets]).max() / abs(ref).max(), 0, 13)
+            self.assertAlmostEqual(abs(out[sets] - run_u(some)[sets]).max() / abs(ref).max(), 0, 13)
+
+    def test_single_precision_rows(self):
+        # The AO rows that stay in double precision under single: none for orthonormal orbitals, and
+        # the rows of the largest norms until the others' mean squared norm is within the bound
+        numpy.random.seed(9)
+        q = numpy.linalg.qr(numpy.random.random((30,30)))[0]
+        self.assertEqual(numint.single_precision_rows(q).sum(), 0)
+        p = q.copy()
+        p[[3,17]] *= 1000
+        p[8] *= 30
+        rows = numint.single_precision_rows(p, 8)
+        self.assertEqual(sorted(numpy.nonzero(rows)[0]), [3, 17])
+        self.assertEqual(rows.dtype, numpy.uint8)
+        self.assertEqual(sorted(numpy.nonzero(numint.single_precision_rows(p, 4))[0]), [3, 8, 17])
+        self.assertLessEqual((p[rows == 0]**2).sum(), 8**2 * (rows == 0).sum())
+        # the spins of an unrestricted reference: their mean
+        self.assertEqual(sorted(numpy.nonzero(numint.single_precision_rows([q, p], 8))[0]), [3, 17])
+        self.assertEqual(numint.single_precision_rows(p, 1e-3).sum(), 30)
+
+        # The densities that single applies to: those whose factor has AO coefficients of at
+        # most FXC_SINGLE_VECTOR_FACTOR times the bound times its orbital coefficients
+        factor = numint.FXC_SINGLE_VECTOR_FACTOR
+        x = numpy.random.random((7, 30, 4)) - .5
+        x[2] = 0
+        x[2,3] = 1
+        a = lib.einsum('pa,kai->kpi', p, x)
+        ratio = numpy.sqrt((a**2).sum(axis=(1,2)) / (x**2).sum(axis=(1,2)))
+        self.assertGreater(ratio.max(), 2 * ratio.min())
+        for amp in (ratio.min() * .99 / factor, numpy.median(ratio) * 1.001 / factor,
+                    ratio.max() * 1.01 / factor):
+            sets = numint.single_precision_sets(a, x, amp)
+            self.assertEqual(sets.dtype, bool)
+            self.assertEqual(list(sets), list(ratio <= factor * amp))
+        self.assertEqual(numint.single_precision_sets(a, x, ratio.min() * .99 / factor).sum(), 0)
+        # orthonormal orbitals: the two norms are the same
+        self.assertTrue(numint.single_precision_sets(lib.einsum('pa,kai->kpi', q, x), x, 1).all())
+        # the spins of an unrestricted response: one norm of each kind for both
+        y = numpy.random.random((7, 30, 3)) - .5
+        b = lib.einsum('pa,kai->kpi', q, y)
+        both = numpy.sqrt(((a**2).sum(axis=(1,2)) + (b**2).sum(axis=(1,2)))
+                          / ((x**2).sum(axis=(1,2)) + (y**2).sum(axis=(1,2))))
+        amp = numpy.median(both) * 1.001 / factor
+        self.assertEqual(list(numint.single_precision_sets([a, b], [x, y.reshape(7, -1)], amp)),
+                         list(both <= factor * amp))
+
     def test_fused_xc_deriv(self):
         # The XC terms of gradients and of the Hessian's AO-diagonal part with the
         # AO values computed in the kernels (numint._FusedXC.dot_terms)
