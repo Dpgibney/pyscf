@@ -737,6 +737,11 @@ def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
         second_order['de2'] = _second_order_term(kept, len(atmlst), 4.)
     return mo1s, e1s
 
+# HessianBase.cphf_xc_single applies with a cphf_residual_tol of at least this: the rounding errors of the
+# single-precision products, which the solver does not see in its residuals, are then below 1/100 of what it
+# leaves (they are to the equations what a residual of about 1e-7 is).
+CPHF_XC_SINGLE_MIN_TOL = 1e-5
+
 # The tolerance of the cheap model's equations in the two-level CPHF, as a fraction of the tolerance of the
 # model's own (cphf.solve_two_level): the residuals of the model are the cheap model's plus the difference
 # of the two responses of the solution, which this leaves room for. Above tolerance they cost a cycle with the
@@ -805,17 +810,21 @@ class _LazyVind:
             self.fx = self.gen_vind(*self.args)
         return self.fx(mo1)
 
-def gen_vind(mf, mo_coeff, mo_occ):
+def gen_vind(mf, mo_coeff, mo_occ, xc_single=False):
+    '''The response function of the CPHF equations. xc_single: the matrix
+    products of the XC response of DFT in single precision, where the response
+    function has that (vind_mo of scf._response_functions).'''
     nao, nmo = mo_coeff.shape
     mocc = mo_coeff[:,mo_occ>0]
     nocc = mocc.shape[1]
     vresp = mf.gen_response(mo_coeff, mo_occ, hermi=1)
     # The XC response from the factors of dm1 where the response function offers it
     vind_mo = getattr(vresp, 'vind_mo', None)
+    kwargs = {'xc_single': True} if xc_single else {}
     def fx(mo1):
         mo1 = mo1.reshape(-1,nmo,nocc)
         if vind_mo is not None:
-            return vind_mo(None, mo1*2) # *2 for double occupancy
+            return vind_mo(None, mo1*2, **kwargs) # *2 for double occupancy
         nset = len(mo1)
         dm1 = numpy.empty((nset,nao,nao))
         for i, x in enumerate(mo1):
@@ -956,16 +965,26 @@ def _cphf_response(hessobj, gen_vind, fx, mo_coeff, mo_occ, residual_tol, verbos
     mf = hessobj.base
     if hessobj.sgx_response:
         mf = _sgx_response_scf(mf, hessobj.sgx_response_level, hessobj.sgx_response_auxbasis)
+    xc_single = _cphf_xc_single(hessobj, residual_tol)
     two_level = None
     gen_two_level = getattr(hessobj, 'gen_vind_two_level', None)
     if hessobj.cphf_two_level and residual_tol is not None and gen_two_level is not None:
-        two_level = gen_two_level(mf, mo_coeff, mo_occ, verbose)
+        two_level = gen_two_level(mf, mo_coeff, mo_occ, verbose, xc_single=xc_single)
     if two_level is not None:
         # the model's own response function only if the solver asks for it
-        fx = _LazyVind(gen_vind, mf, mo_coeff, mo_occ)
-    elif hessobj.sgx_response:
-        fx = gen_vind(mf, mo_coeff, mo_occ)
+        fx = _LazyVind(gen_vind, mf, mo_coeff, mo_occ, xc_single)
+    elif hessobj.sgx_response or xc_single:
+        fx = gen_vind(mf, mo_coeff, mo_occ, xc_single)
     return fx, two_level
+
+def _cphf_xc_single(hessobj, residual_tol):
+    '''Whether the CPHF of a Hessian object takes the XC response of its trial
+    vectors with matrix products in single precision: HessianBase.cphf_xc_single
+    with the residual solver at a tolerance of CPHF_XC_SINGLE_MIN_TOL or more,
+    for a DFT object.'''
+    return bool(getattr(hessobj, 'cphf_xc_single', False) and residual_tol is not None
+                and residual_tol >= CPHF_XC_SINGLE_MIN_TOL
+                and isinstance(hessobj.base, hf.KohnShamDFT))
 
 def _sgx_deriv_k(hessobj, mos_occ, omega, alpha, hyb, with_ek=True, with_ao=False):
     '''The exchange terms of HessianBase.sgx_deriv for the occupied orbitals mos_occ of each spin
@@ -1121,6 +1140,26 @@ class HessianBase(lib.StreamObject):
     # plain solver.
     cphf_two_level = getattr(__config__, 'hessian_rhf_cphf_two_level', True)
     cphf_two_level_nlcgrids_level = getattr(__config__, 'hessian_rhf_cphf_two_level_nlcgrids_level', 0)
+    # The XC-kernel response of the CPHF's trial vectors with matrix products in
+    # single precision (DFT with cphf_residual_tol of CPHF_XC_SINGLE_MIN_TOL or
+    # more; NumInt's rks_fxc_mo and uks_fxc_mo with single): about 9/10 of that
+    # response is matrix products, which take half the time. The densities of
+    # the trial vectors and their potentials are summed in double precision
+    # from rounded factors, and the products of the potentials with the AOs
+    # and the occupied orbitals are rounded for all AOs but those with large
+    # coefficients in the orbitals (numint.single_precision_rows), whose
+    # rounding errors the transformation to the orbitals would multiply: the
+    # diffuse functions of a basis that has them. A trial vector whose own AO
+    # coefficients are too large for rounded factors, next to its orbital
+    # coefficients, goes through the kernel in double precision
+    # (numint.single_precision_sets: a few vectors of a CPHF). The rounding
+    # errors are to the equations what a residual of 1e-7 is (7e-8 and 6e-8
+    # for a 16-atom radical and a 24-atom molecule at wB97M-V/def2-TZVPD),
+    # next to the solver's 1e-4, and the results are reproducible to that and
+    # no longer to the last digits: the rounding makes of a change in the
+    # last digit of a trial vector one of 1e-7 of its response. False: double
+    # precision.
+    cphf_xc_single = getattr(__config__, 'hessian_rhf_cphf_xc_single', True)
     # Seminumerical exchange for the exchange terms at fixed orbitals of a hybrid
     # functional's Hessian: the second derivatives of the exchange energy and
     # the exchange part of the Fock matrix derivatives, in place of the

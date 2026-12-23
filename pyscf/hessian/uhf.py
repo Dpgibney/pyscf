@@ -291,7 +291,8 @@ def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
         second_order['de2'] = rhf_hess._second_order_term(kept, len(atmlst), 2.)
     return (mo1sa,mo1sb), (e1sa,e1sb)
 
-def gen_vind(mf, mo_coeff, mo_occ):
+def gen_vind(mf, mo_coeff, mo_occ, xc_single=False):
+    '''As hessian.rhf.gen_vind, for the orbitals of each spin'''
     nao, nmoa = mo_coeff[0].shape
     nmob = mo_coeff[1].shape[1]
     mocca = mo_coeff[0][:,mo_occ[0]>0]
@@ -302,12 +303,13 @@ def gen_vind(mf, mo_coeff, mo_occ):
     vresp = mf.gen_response(mo_coeff, mo_occ, hermi=1)
     # The XC response from the factors of dm1 where the response function offers it
     vind_mo = getattr(vresp, 'vind_mo', None)
+    kwargs = {'xc_single': True} if xc_single else {}
     def fx(mo1):
         mo1 = mo1.reshape(-1,nmoa*nocca+nmob*noccb)
         nset = len(mo1)
         if vind_mo is not None:
             # the dms are made from mo1 where their AO matrices are needed, a chunk at a time
-            v1a, v1b = vind_mo(None, (mo1[:,:nmoa*nocca], mo1[:,nmoa*nocca:]))
+            v1a, v1b = vind_mo(None, (mo1[:,:nmoa*nocca], mo1[:,nmoa*nocca:]), **kwargs)
             v1vo = numpy.empty_like(mo1)
             v1vo[:,:nmoa*nocca] = v1a.reshape(nset,-1)
             v1vo[:,nmoa*nocca:] = v1b.reshape(nset,-1)

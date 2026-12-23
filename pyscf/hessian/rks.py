@@ -2214,7 +2214,7 @@ def get_vnlc_resp_mo(mf, mol, mo_coeff, mo_occ, a, max_memory, out, ao_out=False
         f_rho_t = f_gamma_t = nabla_rho_t = None
     return out
 
-def _gen_vind_two_level(hessobj, mf, mo_coeff, mo_occ, verbose=None):
+def _gen_vind_two_level(hessobj, mf, mo_coeff, mo_occ, verbose=None, xc_single=False):
     '''(fx_cheap, fx_diff) for the two-level CPHF of a Hessian (HessianBase.cphf_two_level,
     cphf.solve_two_level), for restricted and unrestricted orbitals; None where it does not apply.
 
@@ -2223,7 +2223,7 @@ def _gen_vind_two_level(hessobj, mf, mo_coeff, mo_occ, verbose=None):
     response on its own grids (mf.second_nlcgrids if set, otherwise mf.nlcgrids) minus the one on those:
     two calls of get_vnlc_resp_mo. It does not apply without a VV10 term, where get_vnlc_resp_mo has no
     kernels for the grids, or where the coarse grids have more than half of the points (a quarter of the
-    pairs) of the response's own.'''
+    pairs) of the response's own. xc_single: that of gen_vind, for fx_cheap.'''
     level = hessobj.cphf_two_level_nlcgrids_level
     if level is None or not mf.do_nlc():
         return None
@@ -2260,7 +2260,7 @@ def _gen_vind_two_level(hessobj, mf, mo_coeff, mo_occ, verbose=None):
         return out
 
     if not unrestricted:
-        fx_cheap = rhf_hess.gen_vind(mf_cheap, mo_coeff, mo_occ)
+        fx_cheap = rhf_hess.gen_vind(mf_cheap, mo_coeff, mo_occ, xc_single)
         nmo = mo_coeff.shape[1]
         nocc = numpy.count_nonzero(mo_occ > 0)
         def fx_diff(mo1):
@@ -2273,7 +2273,7 @@ def _gen_vind_two_level(hessobj, mf, mo_coeff, mo_occ, verbose=None):
             return out
     else:
         from pyscf.hessian import uhf as uhf_hess
-        fx_cheap = uhf_hess.gen_vind(mf_cheap, mo_coeff, mo_occ)
+        fx_cheap = uhf_hess.gen_vind(mf_cheap, mo_coeff, mo_occ, xc_single)
         mocc = [mo_coeff[k][:,mo_occ[k]>0] for k in range(2)]
         nmo = [mo_coeff[k].shape[1] for k in range(2)]
         nocc = [mocc[k].shape[1] for k in range(2)]

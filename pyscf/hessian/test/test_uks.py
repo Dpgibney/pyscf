@@ -185,6 +185,43 @@ class KnownValues(unittest.TestCase):
                     v = uhf_hess.gen_vind(mf, mo, occ)(mo1)
                 self.assertAlmostEqual(abs(v - ref).max() / abs(ref).max(), 0, 13)
 
+    def test_cphf_xc_single(self):
+        # As test_rks.py's: the XC response of the trial vectors of both spins with matrix products in
+        # single precision
+        from pyscf.dft import numint
+        from pyscf.hessian import rhf as rhf_hess
+        from pyscf.hessian import uhf as uhf_hess
+        numpy.random.seed(3)
+        # H2+: no beta electrons
+        h2p = gto.M(atom='H 0 0 0; H 0 0 .74', basis='6-31g', charge=1, spin=1)
+        for m, xc in ((mol, 'lda,vwn'), (mol, 'b3lyp'), (mol, 'r2scan'), (h2p, 'pbe')):
+            mf = dft.UKS(m, xc=xc).run(conv_tol=1e-9)
+            mo, occ = mf.mo_coeff, mf.mo_occ
+            nov = sum(c.shape[1] * (o > 0).sum() for c, o in zip(mo, occ))
+            mo1 = numpy.random.random((6, nov)) - .5
+            with lib.temporary_env(numint._FusedXC, lowrank_cheaper=lambda *args, **kwargs: True):
+                ref = uhf_hess.gen_vind(mf, mo, occ)(mo1)
+                v = uhf_hess.gen_vind(mf, mo, occ, xc_single=True)(mo1)
+            err = abs(v - ref).max() / abs(ref).max()
+            self.assertTrue(0 < err < 1e-6, err)
+        mf = dft.UKS(mol, xc='b3lyp').run(conv_tol=1e-9)
+        self.assertTrue(rhf_hess._cphf_xc_single(mf.Hessian(), 1e-4))
+        real = numint._FusedXC.uks_fxc_mo
+        seen = []
+        def spy(self, *args, **kwargs):
+            seen.append(kwargs.get('single'))
+            return real(self, *args, **kwargs)
+        def hess(**kwargs):
+            del seen[:]
+            return mf.Hessian().set(**kwargs).kernel()
+        with lib.temporary_env(numint._FusedXC, lowrank_cheaper=lambda *args, **kwargs: True,
+                               uks_fxc_mo=spy):
+            ref = hess(cphf_xc_single=False)
+            self.assertTrue(seen and all(s is None for s in seen))
+            h = hess()
+            self.assertTrue(any(isinstance(s, numpy.ndarray) for s in seen))
+            self.assertTrue(0 < abs(h - ref).max() < 1e-8, abs(h - ref).max())
+
     def test_uks_hess_atmlst(self):
         mf = dft.UKS(mol)
         mf.xc = 'pbe0'

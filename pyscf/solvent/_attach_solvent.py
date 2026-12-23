@@ -44,8 +44,8 @@ def _solvent_vind_mo(mf, vind_mo, mo_coeff, mo_occ, is_uhf):
     if not is_uhf:
         mocc = mo_coeff[:,mo_occ>0]
         nmo, nocc = mo_coeff.shape[1], mocc.shape[1]
-        def vind_mo_with_solvent(dm1, x):
-            v1mo = vind_mo(dm1, x)
+        def vind_mo_with_solvent(dm1, x, **kwargs):
+            v1mo = vind_mo(dm1, x, **kwargs)
             if not with_solvent.equilibrium_solvation:
                 return v1mo
             x = numpy.asarray(x).reshape(-1,nmo,nocc)
@@ -61,8 +61,8 @@ def _solvent_vind_mo(mf, vind_mo, mo_coeff, mo_occ, is_uhf):
     else:
         mocc = [mo_coeff[k][:,mo_occ[k]>0] for k in range(2)]
         shapes = [(mo_coeff[k].shape[1], mocc[k].shape[1]) for k in range(2)]
-        def vind_mo_with_solvent(dm1, x):
-            v1mo = vind_mo(dm1, x)
+        def vind_mo_with_solvent(dm1, x, **kwargs):
+            v1mo = vind_mo(dm1, x, **kwargs)
             if not with_solvent.equilibrium_solvation:
                 return v1mo
             v1mo = [numpy.asarray(v) for v in v1mo]

@@ -411,6 +411,61 @@ class KnownValues(unittest.TestCase):
                     v = rhf_hess.gen_vind(mf, mo, occ)(mo1)
                 self.assertAlmostEqual(abs(v - ref).max() / abs(ref).max(), 0, 13)
 
+    def test_cphf_xc_single(self):
+        # The XC response of the CPHF's trial vectors with matrix products in single precision
+        # (cphf_xc_single, on by default: with the residual solver at a tolerance of 1e-5 or more)
+        from pyscf import scf
+        from pyscf.dft import numint
+        from pyscf.hessian import rhf as rhf_hess
+        numpy.random.seed(3)
+        for xc in ('lda,vwn', 'b3lyp', 'r2scan'):
+            mf = dft.RKS(mol, xc=xc).run(conv_tol=1e-9)
+            mo, occ = mf.mo_coeff, mf.mo_occ
+            mo1 = numpy.random.random((6, mo.shape[1], (occ > 0).sum())) - .5
+            with lib.temporary_env(numint._FusedXC, lowrank_cheaper=lambda *args: True):
+                ref = rhf_hess.gen_vind(mf, mo, occ)(mo1)
+                v = rhf_hess.gen_vind(mf, mo, occ, xc_single=True)(mo1)
+                # no AO row in double precision
+                with lib.temporary_env(numint, FXC_SINGLE_AMPLIFICATION=1e9):
+                    v_all = rhf_hess.gen_vind(mf, mo, occ, xc_single=True)(mo1)
+                # a bound that no density meets: all of them by the kernel in double precision
+                with lib.temporary_env(numint, FXC_SINGLE_AMPLIFICATION=1e-9):
+                    v_none = rhf_hess.gen_vind(mf, mo, occ, xc_single=True)(mo1)
+            for x in (v, v_all):
+                err = abs(x - ref).max() / abs(ref).max()
+                self.assertTrue(0 < err < 1e-6, err)
+            self.assertAlmostEqual(abs(v_none - ref).max() / abs(ref).max(), 0, 13)
+        hobj = mf.Hessian()
+        self.assertTrue(hobj.cphf_xc_single)
+        self.assertTrue(rhf_hess._cphf_xc_single(hobj, 1e-4))
+        self.assertTrue(rhf_hess._cphf_xc_single(hobj, rhf_hess.CPHF_XC_SINGLE_MIN_TOL))
+        # not for a tolerance that the rounding errors are not far below, not for cphf.solve,
+        # not without an XC response
+        self.assertFalse(rhf_hess._cphf_xc_single(hobj, 1e-6))
+        self.assertFalse(rhf_hess._cphf_xc_single(hobj, None))
+        self.assertFalse(rhf_hess._cphf_xc_single(scf.RHF(mol).Hessian(), 1e-4))
+        self.assertFalse(rhf_hess._cphf_xc_single(mf.Hessian().set(cphf_xc_single=False), 1e-4))
+        # the Hessian: what its CPHF passes to the kernel, and what that changes
+        real = numint._FusedXC.rks_fxc_mo
+        seen = []
+        def spy(self, *args, **kwargs):
+            seen.append(kwargs.get('single'))
+            return real(self, *args, **kwargs)
+        def hess(**kwargs):
+            del seen[:]
+            return mf.Hessian().set(**kwargs).kernel()
+        with lib.temporary_env(numint._FusedXC, lowrank_cheaper=lambda *args: True,
+                               rks_fxc_mo=spy):
+            ref = hess(cphf_xc_single=False)
+            self.assertTrue(seen and all(s is None for s in seen))
+            h = hess()
+            self.assertTrue(any(isinstance(s, numpy.ndarray) for s in seen))
+            self.assertTrue(0 < abs(h - ref).max() < 1e-8, abs(h - ref).max())
+            # at a tight tolerance the response stays in double precision
+            h = hess(cphf_residual_tol=1e-7)
+            self.assertTrue(seen and all(s is None for s in seen))
+            self.assertAlmostEqual(abs(h - ref).max(), 0, 6)
+
     def test_cphf_two_level(self):
         # Two-level CPHF (cphf_two_level, on by default): the trial vectors take the VV10 response
         # on coarse grids, and the solution takes it once on the grids of the model. The Hessian

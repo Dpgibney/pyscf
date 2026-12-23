@@ -51,6 +51,23 @@ class _Terms:
         self.t0 = logger.perf_counter()
         return logger.Progress(self.mf, self.label(what), self.nset, 'densities')
 
+def _log_xc_single(mf, xc_rows, sets):
+    '''One line, at the first response of a vind_mo that takes its XC part in
+    single precision: xc_rows['rows'] of numint.single_precision_rows and how
+    many densities numint.single_precision_sets (sets) admitted; and one
+    (debug) for a later response with densities that it left in double
+    precision'''
+    ndouble = sets.size - numpy.count_nonzero(sets)
+    if 'logged' not in xc_rows:
+        xc_rows['logged'] = True
+        rows = xc_rows['rows']
+        logger.info(mf, '    XC response from the factors with matrix products in single precision '
+                    '(%d of %d AO rows of the last one in double precision), here for %d of %d '
+                    'densities', rows.sum(), rows.size, sets.size - ndouble, sets.size)
+    elif ndouble:
+        logger.debug(mf, '    XC response: %d of %d densities in double precision (the AO coefficients '
+                     'of their factors)', ndouble, sets.size)
+
 def _cphf_chunk(mf, nset, nao, with_j, with_k, direct=None):
     '''The dms that a CPHF response holds at a time for a J/K call (with_j,
     with_k) of direct SCF: as many whole batches of that call as their dms and
@@ -290,10 +307,11 @@ def _gen_rhf_response(mf, mo_coeff=None, mo_occ=None, *, dm0=None,
             fused = numint._fused_xc_mo(ni, mol, grids, xctype, max_memory)
         if fused is not None:
             fxc_mo = None
-            def xc_lowrank(a, P, Q, progress=None):
+            def xc_lowrank(a, P, Q, progress=None, single=None, single_sets=None):
                 '''w[k] = P^T v_xc[k] Q for the XC responses of the dms whose
                 symmetric parts are a[k] Q^T + Q a[k]^T, None where this path
-                is not the cheaper one'''
+                is not the cheaper one. single, single_sets: those of NumInt's
+                rks_fxc_mo (matrix products in single precision).'''
                 nonlocal fxc_mo
                 if not (a.dtype == P.dtype == Q.dtype == numpy.double and
                         fused.lowrank_cheaper(xctype, a.shape[2], Q.shape[1], len(a))):
@@ -307,7 +325,8 @@ def _gen_rhf_response(mf, mo_coeff=None, mo_occ=None, *, dm0=None,
                     else:
                         fxc_mo = fxc[0,:,0] - fxc[0,:,1]
                 w = numpy.zeros((len(a), P.shape[1], Q.shape[1]))
-                fused.rks_fxc_mo(ni, xctype, fxc_mo, a, Q, P, Q, w, progress=progress)
+                fused.rks_fxc_mo(ni, xctype, fxc_mo, a, Q, P, Q, w, progress=progress,
+                                 single=single, single_sets=single_sets)
                 return w
 
             def vind_lowrank(dm1, a, P, Q):
@@ -325,10 +344,18 @@ def _gen_rhf_response(mf, mo_coeff=None, mo_occ=None, *, dm0=None,
             if singlet is None and mo_coeff is not None and mo_occ is not None:
                 mocc = mo_coeff[:,mo_occ>0]
                 nmo, nocc = mo_coeff.shape[1], mocc.shape[1]
-                def vind_mo(dm1, x):
+                xc_rows = {}
+                def vind_mo(dm1, x, xc_single=False):
                     '''mo_coeff^T vind(dm1) mocc for the symmetric dms
                     dm1 = mo_coeff x mocc^T + h.c., x[nset,nmo,nocc], made from x
-                    for dm1=None. The AO matrices of the dms and of their J and K
+                    for dm1=None. xc_single: the matrix products of the XC
+                    response from the factors in single precision, but for the
+                    AO rows that numint.single_precision_rows(mo_coeff) keeps
+                    in double precision and for the dms that
+                    numint.single_precision_sets leaves to the kernel in
+                    double precision: for the trial vectors of a solver
+                    whose tolerance is well above the rounding errors that
+                    leaves. The AO matrices of the dms and of their J and K
                     responses exist for a chunk of the dms at a time: the J/K
                     call with J by chunks of its own, then the K-only calls by
                     chunks of the larger K-only batches, so that no J/K call
@@ -343,8 +370,17 @@ def _gen_rhf_response(mf, mo_coeff=None, mo_occ=None, *, dm0=None,
                     nao = mo_coeff.shape[0]
                     a = lib.einsum('pa,kai->kpi', mo_coeff, x)
                     terms = _Terms(mf, nset)
-                    v1mo = xc_lowrank(a, mo_coeff, mocc, terms.progress('XC'))
+                    single = sets = None
+                    if xc_single:
+                        if 'rows' not in xc_rows:
+                            xc_rows['rows'] = numint.single_precision_rows(mo_coeff)
+                        single = xc_rows['rows']
+                        sets = numint.single_precision_sets(a, x)
+                    v1mo = xc_lowrank(a, mo_coeff, mocc, terms.progress('XC'), single=single,
+                                      single_sets=sets)
                     with_xc = v1mo is None
+                    if single is not None and not with_xc:
+                        _log_xc_single(mf, xc_rows, sets)
                     if with_xc:
                         v1mo = numpy.zeros((nset,nmo,nocc))
 
@@ -555,9 +591,10 @@ def _gen_uhf_response(mf, mo_coeff=None, mo_occ=None, *, dm0=None,
                 # no occupied orbitals)
                 s0 = int(numpy.prod(shapes[1]) > numpy.prod(shapes[0]))
 
-                def xc_from_factors(a, v1mo, progress=None):
+                def xc_from_factors(a, v1mo, progress=None, single=None, single_sets=None):
                     """v1mo[s] += the XC response from the factors, where that path
-                    is the cheaper one; whether it was"""
+                    is the cheaper one; whether it was. single, single_sets: those
+                    of NumInt's uks_fxc_mo (matrix products in single precision)."""
                     nset = len(a[0])
                     if not (all(x.dtype == numpy.double for x in (*a, *mo_coeff, *mocc)) and
                             fused.lowrank_cheaper(xctype, a[0].shape[2] + a[1].shape[2],
@@ -565,7 +602,7 @@ def _gen_uhf_response(mf, mo_coeff=None, mo_occ=None, *, dm0=None,
                                                   nspin=2)):
                         return False
                     fused.uks_fxc_mo(ni, xctype, fxc, a, mocc, mo_coeff, mocc, v1mo,
-                                     progress=progress)
+                                     progress=progress, single=single, single_sets=single_sets)
                     return True
 
                 def k_from_factors(a, v1mo):
@@ -634,10 +671,12 @@ def _gen_uhf_response(mf, mo_coeff=None, mo_occ=None, *, dm0=None,
                     v1mo[1] += lib.einsum('pa,kpi->kai', mo_coeff[1], vq[:,:,nocc[0]:])
                     return True
 
-                def vind_mo(dm1, x):
+                xc_rows = {}
+                def vind_mo(dm1, x, xc_single=False):
                     '''(mo_coeff[s]^T vind(dm1)[s] mocc[s]) for s = alpha, beta, for
                     the symmetric spin dms dm1[s] = mo_coeff[s] x[s] mocc[s]^T + h.c.,
-                    x[s][nset,nmo_s,nocc_s], made from x for dm1=None. As
+                    x[s][nset,nmo_s,nocc_s], made from x for dm1=None; xc_single
+                    as that of _gen_rhf_response's vind_mo. As
                     _gen_rhf_response's vind_mo: the XC and VV10 responses and
                     SGX's K of many densities come from the factors of the dms,
                     and the AO matrices of the dms and of their responses exist
@@ -651,7 +690,16 @@ def _gen_uhf_response(mf, mo_coeff=None, mo_occ=None, *, dm0=None,
                          for s in range(2)]
                     v1mo = [numpy.zeros((nset, *shapes[s])) for s in range(2)]
                     terms = _Terms(mf, nset)
-                    with_xc = not xc_from_factors(a, v1mo, terms.progress('XC'))
+                    single = sets = None
+                    if xc_single:
+                        if 'rows' not in xc_rows:
+                            xc_rows['rows'] = numint.single_precision_rows(list(mo_coeff))
+                        single = xc_rows['rows']
+                        sets = numint.single_precision_sets(a, [xs.reshape(nset, -1) for xs in x])
+                    with_xc = not xc_from_factors(a, v1mo, terms.progress('XC'), single=single,
+                                                  single_sets=sets)
+                    if single is not None and not with_xc:
+                        _log_xc_single(mf, xc_rows, sets)
                     terms.done()
                     k_done = k_from_factors(a, v1mo)
                     terms.done('exchange' if k_done else None)
