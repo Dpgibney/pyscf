@@ -733,21 +733,23 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
     ni = mf._numint
     xctype = ni._xc_type(mf.xc)
     aoslices = mol.aoslice_by_atom()
-    shls_slice = (0, mol.nbas)
     ao_loc = mol.ao_loc_nr()
     prog = logger.Progress(hessobj, 'XC Fock matrix derivatives', grids.weights.size)
-    dm0a, dm0b = mf.make_rdm1(mo_coeff, mo_occ)
+    # the density matrices as sums over the occupied orbitals, for the orbital responses of the densities
+    factors = [rks_hess._density_factors(mo_coeff[s], mo_occ[s]) for s in range(2)]
+    ao_atm = numpy.repeat(numpy.arange(mol.natm), aoslices[:,3] - aoslices[:,2])
 
     # vmat[0] for alpha, vmat[1] for beta
     vmat = numpy.zeros((2,mol.natm,3,nao,nao))
     vmata, vmatb = vmat
-    # The arrays of a block beside the AO values (as in rks_hess._get_vxc_deriv1): the AO-density products of
-    # both spins and the potentials of the 3*natm perturbations of both
+    # The arrays of a block beside the AO values (as in rks_hess._get_vxc_deriv1): the AOs of the block and
+    # their products with a density matrix, and the orbital responses and potentials of the 3*natm
+    # perturbations of both spins
     ncomp = {'LDA': 1, 'GGA': 4, 'MGGA': 5}[xctype]
     if xctype == 'LDA':
-        max_memory = rks_hess._xc_block_memory(mf, max_memory, 1, 4*nao + 12*mol.natm, vmat.nbytes/1e6)
+        max_memory = rks_hess._xc_block_memory(mf, max_memory, 1, 8*nao + 18*mol.natm, vmat.nbytes/1e6)
     else:
-        max_memory = rks_hess._xc_block_memory(mf, max_memory, 2, 13*nao + 12*ncomp*mol.natm,
+        max_memory = rks_hess._xc_block_memory(mf, max_memory, 2, 17*nao + 18*ncomp*mol.natm,
                                                vmat.nbytes/1e6)
     # at least 2000 MB, as before: with less, the sets of perturbations a pass of the fused kernels takes
     # (mo_chunk) become few and the passes many
@@ -804,27 +806,19 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
         for ao, mask, weight, coords \
                 in prog.blocks(ni.block_loop(mol, grids, nao, ao_deriv, max_memory)):
             ip0, ip1 = ip1, ip1 + weight.size
-            rhoa = ni.eval_rho2(mol, ao[0], mo_coeff[0], mo_occ[0], mask, xctype)
-            rhob = ni.eval_rho2(mol, ao[0], mo_coeff[1], mo_occ[1], mask, xctype)
-            vxc, fxc = ni.eval_xc_eff(mf.xc, (rhoa, rhob), 2, xctype=xctype)[1:3]
+            rho, O = rks_hess._block_density_response(mol, ao, mask, factors, ao_atm, xctype)
+            vxc, fxc = ni.eval_xc_eff(mf.xc, rho[:,0], 2, xctype=xctype)[1:3]
             wv = weight * vxc[:,0]
             # The rows of atom ia of vip enter vmat[ia] (as in rks_hess._get_vxc_deriv1)
             aow = numint._scale_ao(ao[0], wv[0])
             rks_grad._d1_dot_(vipa, mol, ao[1:4], aow, mask, ao_loc, True)
             aow = numint._scale_ao(ao[0], wv[1])
             rks_grad._d1_dot_(vipb, mol, ao[1:4], aow, mask, ao_loc, True)
-            ao_dm0a = numint._dot_ao_dm(mol, ao[0], dm0a, mask, shls_slice, ao_loc)
-            ao_dm0b = numint._dot_ao_dm(mol, ao[0], dm0b, mask, shls_slice, ao_loc)
-            wf = weight * fxc[:,0,:,0]
-            wv = numpy.empty((2,mol.natm,3,1,weight.size))
-            for ia in range(mol.natm):
-                p0, p1 = aoslices[ia][2:]
-# First order density = rho1 * 2.  *2 is not applied because + c.c. in the end
-                rho1a = numpy.einsum('xpi,pi->xp', ao[1:,:,p0:p1], ao_dm0a[:,p0:p1])
-                rho1b = numpy.einsum('xpi,pi->xp', ao[1:,:,p0:p1], ao_dm0b[:,p0:p1])
-                w  = wf[0,:,None] * rho1a
-                w += wf[1,:,None] * rho1b
-                wv[:,ia,:,0] = w
+            # The kernel applied to minus the orbital responses of each atom: of half of them, the first
+            # order densities without their complex conjugates, which the end adds
+            wv = rks_hess._grid_fxc_dot(O, (weight * fxc).reshape(2,1,2,1,-1))
+            wv *= -.5
+            O = None
             if grid_response:
                 grid_terms(wv, vxc, (weight * vxc[:,0])[:,None], ao, mask, ip0, ip1, .5)
             # vmat[s,ia,i] += (ao[0]*wv[s,ia,i]).T.dot(ao[0]) for both spins and all atoms
@@ -834,7 +828,7 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
             if not add_potentials(wv, ip0, ip1):
                 numint._dot_sets_aow_ao(vmat.reshape(-1,nao,nao), ao, wv.reshape(-1,1,weight.size),
                                         mask, ao_loc)
-            ao_dm0a = ao_dm0b = aow = wv = None
+            aow = wv = None
 
         for ia in range(mol.natm):
             p0, p1 = aoslices[ia][2:]
@@ -850,25 +844,18 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
         for ao, mask, weight, coords \
                 in prog.blocks(ni.block_loop(mol, grids, nao, ao_deriv, max_memory)):
             ip0, ip1 = ip1, ip1 + weight.size
-            rhoa = ni.eval_rho2(mol, ao[:4], mo_coeff[0], mo_occ[0], mask, xctype)
-            rhob = ni.eval_rho2(mol, ao[:4], mo_coeff[1], mo_occ[1], mask, xctype)
-            vxc, fxc = ni.eval_xc_eff(mf.xc, (rhoa, rhob), 2, xctype=xctype)[1:3]
+            rho, O = rks_hess._block_density_response(mol, ao, mask, factors, ao_atm, xctype)
+            vxc, fxc = ni.eval_xc_eff(mf.xc, rho, 2, xctype=xctype)[1:3]
             wv = weight * vxc
             wv[:,0] *= .5
             rks_grad._gga_grad_sum_(vipa, mol, ao, wv[0], mask, ao_loc)
             rks_grad._gga_grad_sum_(vipb, mol, ao, wv[1], mask, ao_loc)
 
-            ao_dm0a = [numint._dot_ao_dm(mol, ao[i], dm0a, mask, shls_slice, ao_loc) for i in range(4)]
-            ao_dm0b = [numint._dot_ao_dm(mol, ao[i], dm0b, mask, shls_slice, ao_loc) for i in range(4)]
-            wf = weight * fxc
             wv0 = wv
-            wv = numpy.empty((2,mol.natm,3,4,weight.size))
-            for ia in range(mol.natm):
-                dR_rho1a = rks_hess._make_dR_rho1(ao, ao_dm0a, ia, aoslices, xctype)
-                dR_rho1b = rks_hess._make_dR_rho1(ao, ao_dm0b, ia, aoslices, xctype)
-                w  = numpy.einsum('xbyg,sxg->bsyg', wf[0], dR_rho1a)
-                w += numpy.einsum('xbyg,sxg->bsyg', wf[1], dR_rho1b)
-                wv[:,ia] = w
+            # the kernel applied to minus the orbital responses of each atom
+            wv = rks_hess._grid_fxc_dot(O, weight * fxc)
+            wv *= -1
+            O = None
             if grid_response:
                 grid_terms(wv, vxc, wv0, ao, mask, ip0, ip1, 1.)
             wv[:,:,:,0] *= .5
@@ -876,7 +863,7 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
             if not add_potentials(wv, ip0, ip1):
                 numint._dot_sets_aow_ao(vmat.reshape(-1,nao,nao), ao, wv.reshape(-1,4,weight.size),
                                         mask, ao_loc)
-            ao_dm0a = ao_dm0b = wv = None
+            wv = None
 
         for ia in range(mol.natm):
             p0, p1 = aoslices[ia][2:]
@@ -893,9 +880,8 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
         for ao, mask, weight, coords \
                 in prog.blocks(ni.block_loop(mol, grids, nao, ao_deriv, max_memory)):
             ip0, ip1 = ip1, ip1 + weight.size
-            rhoa = ni.eval_rho2(mol, ao[:10], mo_coeff[0], mo_occ[0], mask, xctype)
-            rhob = ni.eval_rho2(mol, ao[:10], mo_coeff[1], mo_occ[1], mask, xctype)
-            vxc, fxc = ni.eval_xc_eff(mf.xc, (rhoa, rhob), 2, xctype=xctype)[1:3]
+            rho, O = rks_hess._block_density_response(mol, ao, mask, factors, ao_atm, xctype)
+            vxc, fxc = ni.eval_xc_eff(mf.xc, rho, 2, xctype=xctype)[1:3]
             wv = weight * vxc
             wv[:,0] *= .5
             wv[:,4] *= .5
@@ -905,17 +891,11 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
             rks_grad._tau_grad_dot_(vipa, mol, ao, wv[0,4], mask, ao_loc, True)
             rks_grad._tau_grad_dot_(vipb, mol, ao, wv[1,4], mask, ao_loc, True)
 
-            ao_dm0a = [numint._dot_ao_dm(mol, ao[i], dm0a, mask, shls_slice, ao_loc) for i in range(4)]
-            ao_dm0b = [numint._dot_ao_dm(mol, ao[i], dm0b, mask, shls_slice, ao_loc) for i in range(4)]
-            wf = weight * fxc
             wv0 = wv
-            wv = numpy.empty((2,mol.natm,3,5,weight.size))
-            for ia in range(mol.natm):
-                dR_rho1a = rks_hess._make_dR_rho1(ao, ao_dm0a, ia, aoslices, xctype)
-                dR_rho1b = rks_hess._make_dR_rho1(ao, ao_dm0b, ia, aoslices, xctype)
-                w  = numpy.einsum('xbyg,sxg->bsyg', wf[0], dR_rho1a)
-                w += numpy.einsum('xbyg,sxg->bsyg', wf[1], dR_rho1b)
-                wv[:,ia] = w
+            # the kernel applied to minus the orbital responses of each atom
+            wv = rks_hess._grid_fxc_dot(O, weight * fxc)
+            wv *= -1
+            O = None
             if grid_response:
                 grid_terms(wv, vxc, wv0, ao, mask, ip0, ip1, 1.)
             wv[:,:,:,0] *= .5
@@ -925,7 +905,7 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
             if not add_potentials(wv, ip0, ip1):
                 numint._dot_sets_aow_ao(vmat.reshape(-1,nao,nao), ao, wv.reshape(-1,5,weight.size),
                                         mask, ao_loc)
-            ao_dm0a = ao_dm0b = wv = None
+            wv = None
 
         for ia in range(mol.natm):
             p0, p1 = aoslices[ia][2:]

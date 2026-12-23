@@ -1624,6 +1624,26 @@ def _vv10_grid_response_terms(mf, mol, grids, vv, factors, drho_dA, dgamma_dA, u
         X = Q = ao_s = None
     return d2e
 
+def _block_density_response(mol, ao, mask, factors, ao_atm, xctype):
+    '''(rho, O) on the points of ao [comp,ng,nao] (a block of block_loop, to second derivatives; first for
+    LDA): the densities rho [nspin,ncomp,ng] of the density matrices L R^T of factors (_density_factors) and
+    their orbital responses O [nspin,natm,3,ncomp,ng], drho/dR of the atoms' AOs, for all atoms in one pass
+    over the AOs (_grid_orbital_response), from the products of the AOs with the factors
+    (_ao_dm_products). ao_atm: the atom of each AO.'''
+    natm = mol.natm
+    ncomp = {'LDA': 1, 'GGA': 4, 'MGGA': 5}[xctype]
+    ng = ao.shape[1]
+    rho = numpy.zeros((len(factors),ncomp,ng))
+    O = numpy.zeros((len(factors),natm,3,ncomp,ng))
+    idx = _nonzero_aos(mol, mask, mol.nao)
+    if idx.size:
+        ao_s = _block_aos(ao, idx)
+        seg = _AtomSegments(ao_atm[idx], natm)
+        for s, f in enumerate(factors):
+            X = _ao_dm_products(ao_s, f, idx, 1 if xctype == 'LDA' else 4)
+            _grid_orbital_response(ao_s, X, xctype, seg, rho[s], O[s])
+    return rho, O
+
 def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
     '''The XC part of the Fock matrix derivatives, [natm,3,nao,nao].
 
@@ -1648,10 +1668,11 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
     ni = mf._numint
     xctype = ni._xc_type(mf.xc)
     aoslices = mol.aoslice_by_atom()
-    shls_slice = (0, mol.nbas)
     ao_loc = mol.ao_loc_nr()
     prog = logger.Progress(hessobj, 'XC Fock matrix derivatives', grids.weights.size)
-    dm0 = mf.make_rdm1(mo_coeff, mo_occ)
+    # the density matrix as a sum over the occupied orbitals, for the orbital response of the density
+    factors = [_density_factors(mo_coeff, mo_occ)]
+    ao_atm = numpy.repeat(numpy.arange(mol.natm), aoslices[:,3] - aoslices[:,2])
 
     v_ip = numpy.zeros((3,nao,nao))
     vmat = numpy.zeros((mol.natm,3,nao,nao))
@@ -1693,13 +1714,14 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
             fused.dot_ao_mo(p0, p1, wv[k0:k1], xctype, mocc, vq)
             occ_sets[k0:k1] -= vq
         return True
-    # Per grid point besides the AO values: ao_dm0 and the scaled AO products of the gradient terms, and
-    # the potentials of the 3*natm perturbations (with their temporaries)
+    # Per grid point besides the AO values: those of the AOs of a block and their products with the
+    # density matrix (_block_density_response), the scaled AO products of the gradient terms, and the
+    # orbital responses and potentials of the 3*natm perturbations (with their temporaries)
     ncomp = {'LDA': 1, 'GGA': 4, 'MGGA': 5}[xctype]
     if xctype == 'LDA':
-        max_memory = _xc_block_memory(mf, max_memory, 1, 3*nao + 6*mol.natm, vmat.nbytes/1e6)
+        max_memory = _xc_block_memory(mf, max_memory, 1, 8*nao + 9*mol.natm, vmat.nbytes/1e6)
     else:
-        max_memory = _xc_block_memory(mf, max_memory, 2, 9*nao + 6*ncomp*mol.natm,
+        max_memory = _xc_block_memory(mf, max_memory, 2, 17*nao + 9*ncomp*mol.natm,
                                       vmat.nbytes/1e6)
     ip1 = 0
     if xctype == 'LDA':
@@ -1707,20 +1729,17 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
         for ao, mask, weight, coords \
                 in prog.blocks(ni.block_loop(mol, grids, nao, ao_deriv, max_memory)):
             ip0, ip1 = ip1, ip1 + weight.size
-            rho = ni.eval_rho2(mol, ao[0], mo_coeff, mo_occ, mask, xctype)
-            vxc, fxc = ni.eval_xc_eff(mf.xc, rho, 2, xctype=xctype)[1:3]
+            rho, O = _block_density_response(mol, ao, mask, factors, ao_atm, xctype)
+            vxc, fxc = ni.eval_xc_eff(mf.xc, rho[0,0], 2, xctype=xctype)[1:3]
             wv = weight * vxc[0]
             aow = numint._scale_ao(ao[0], wv)
             rks_grad._d1_dot_(v_ip, mol, ao[1:4], aow, mask, ao_loc, True)
 
-            ao_dm0 = numint._dot_ao_dm(mol, ao[0], dm0, mask, shls_slice, ao_loc)
-            wf = weight * fxc[0,0]
-            wv = numpy.empty((mol.natm,3,1,weight.size))
-            for ia in range(mol.natm):
-                p0, p1 = aoslices[ia][2:]
-# First order density = rho1 * 2.  *2 is not applied because + c.c. in the end
-                rho1 = numpy.einsum('xpi,pi->xp', ao[1:,:,p0:p1], ao_dm0[:,p0:p1])
-                wv[ia,:,0] = wf * rho1
+            # The kernel applied to minus the orbital response of each atom: of half of it, the first
+            # order density without its complex conjugate, which the end adds
+            wv = _grid_fxc_dot(O, (weight * fxc).reshape(1,1,1,1,-1))[0]
+            wv *= -.5
+            O = None
             if grid_response:
                 grid_terms(wv, vxc, (weight * vxc[0])[None], ao, mask, ip0, ip1, .5)
             # vmat[ia,i] += (ao[0]*wv[ia,i]).T.dot(ao[0]) for all atoms at once
@@ -1730,27 +1749,24 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
             if not add_potentials(wv, ip0, ip1):
                 numint._dot_sets_aow_ao(vmat.reshape(-1,nao,nao), ao, wv.reshape(-1,1,weight.size),
                                         mask, ao_loc)
-            ao_dm0 = wv = None
+            wv = None
 
     elif xctype == 'GGA':
         ao_deriv = 2
         for ao, mask, weight, coords \
                 in prog.blocks(ni.block_loop(mol, grids, nao, ao_deriv, max_memory)):
             ip0, ip1 = ip1, ip1 + weight.size
-            rho = ni.eval_rho2(mol, ao[:4], mo_coeff, mo_occ, mask, xctype)
-            vxc, fxc = ni.eval_xc_eff(mf.xc, rho, 2, xctype=xctype)[1:3]
+            rho, O = _block_density_response(mol, ao, mask, factors, ao_atm, xctype)
+            vxc, fxc = ni.eval_xc_eff(mf.xc, rho[0], 2, xctype=xctype)[1:3]
             wv = weight * vxc
             wv[0] *= .5
             rks_grad._gga_grad_sum_(v_ip, mol, ao, wv, mask, ao_loc)
 
-            ao_dm0 = [numint._dot_ao_dm(mol, ao[i], dm0, mask, shls_slice, ao_loc)
-                      for i in range(4)]
-            wf = weight * fxc
             wv0 = wv
-            wv = numpy.empty((mol.natm,3,4,weight.size))
-            for ia in range(mol.natm):
-                dR_rho1 = _make_dR_rho1(ao, ao_dm0, ia, aoslices, xctype)
-                wv[ia] = numpy.einsum('xyg,sxg->syg', wf, dR_rho1)
+            # the kernel applied to minus the orbital response of each atom
+            wv = _grid_fxc_dot(O, (weight * fxc)[None,:,None])[0]
+            wv *= -1
+            O = None
             if grid_response:
                 grid_terms(wv, vxc, wv0, ao, mask, ip0, ip1, 1.)
             wv[:,:,0] *= .5
@@ -1758,7 +1774,7 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
             if not add_potentials(wv, ip0, ip1):
                 numint._dot_sets_aow_ao(vmat.reshape(-1,nao,nao), ao, wv.reshape(-1,4,weight.size),
                                         mask, ao_loc)
-            ao_dm0 = wv = None
+            wv = None
 
     elif xctype == 'MGGA':
         _check_mgga_grids(grids)
@@ -1766,21 +1782,19 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
         for ao, mask, weight, coords \
                 in prog.blocks(ni.block_loop(mol, grids, nao, ao_deriv, max_memory)):
             ip0, ip1 = ip1, ip1 + weight.size
-            rho = ni.eval_rho2(mol, ao[:10], mo_coeff, mo_occ, mask, xctype)
-            vxc, fxc = ni.eval_xc_eff(mf.xc, rho, 2, xctype=xctype)[1:3]
+            rho, O = _block_density_response(mol, ao, mask, factors, ao_atm, xctype)
+            vxc, fxc = ni.eval_xc_eff(mf.xc, rho[0], 2, xctype=xctype)[1:3]
             wv = weight * vxc
             wv[0] *= .5
             wv[4] *= .5  # for the factor 1/2 in tau
             rks_grad._gga_grad_sum_(v_ip, mol, ao, wv, mask, ao_loc)
             rks_grad._tau_grad_dot_(v_ip, mol, ao, wv[4], mask, ao_loc, True)
 
-            ao_dm0 = [numint._dot_ao_dm(mol, ao[i], dm0, mask, shls_slice, ao_loc) for i in range(4)]
-            wf = weight * fxc
             wv0 = wv
-            wv = numpy.empty((mol.natm,3,5,weight.size))
-            for ia in range(mol.natm):
-                dR_rho1 = _make_dR_rho1(ao, ao_dm0, ia, aoslices, xctype)
-                wv[ia] = numpy.einsum('xyg,sxg->syg', wf, dR_rho1)
+            # the kernel applied to minus the orbital response of each atom
+            wv = _grid_fxc_dot(O, (weight * fxc)[None,:,None])[0]
+            wv *= -1
+            O = None
             if grid_response:
                 grid_terms(wv, vxc, wv0, ao, mask, ip0, ip1, 1.)
             wv[:,:,0] *= .5
@@ -1790,7 +1804,7 @@ def _get_vxc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, occ_out=None):
             if not add_potentials(wv, ip0, ip1):
                 numint._dot_sets_aow_ao(vmat.reshape(-1,nao,nao), ao, wv.reshape(-1,5,weight.size),
                                         mask, ao_loc)
-            ao_dm0 = wv = None
+            wv = None
 
     if wv0_all is not None:
         # The points of atom G move with it: vmat[G] -= v_G, the gradient-type matrix of the ground-state
