@@ -200,12 +200,13 @@ def partial_hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
                       atmlst=None, max_memory=4000, verbose=None):
     '''Partial derivative
     '''
+    _check_sgx_deriv(hessobj)
     e1, ej, ek = _partial_hess_ejk(hessobj, mo_energy, mo_coeff, mo_occ,
                                    atmlst, max_memory, verbose, True)
     return e1 + ej - ek  # (A,B,dR_A,dR_B)
 
 def _partial_hess_ejk(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
-                      atmlst=None, max_memory=4000, verbose=None, with_k=True):
+                      atmlst=None, max_memory=4000, verbose=None, with_k=True, with_j=True):
     log = logger.new_logger(hessobj, verbose)
     time0 = t1 = (logger.process_clock(), logger.perf_counter())
 
@@ -223,8 +224,10 @@ def _partial_hess_ejk(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
 
     s1aa, s1ab, s1a = get_ovlp(mol)
 
-    # Skip the K-type contractions when no exact exchange is needed (with_k=False)
-    ej, ek = _partial_hess_2e(mol, dm0, [dm0], 1, atmlst, with_k=with_k, verbose=log)
+    # Skip the K-type contractions when no exact exchange is needed (with_k=False), and the
+    # J-type ones when the caller has the Coulomb term (with_j=False): the blocks are then zero
+    ej, ek = _partial_hess_2e(mol, dm0, [dm0], 1, atmlst, with_j=with_j, with_k=with_k,
+                              verbose=log)
     t1 = log.timer_debug1('two-electron terms', *t1)
 
     aoslices = mol.aoslice_by_atom()
@@ -530,6 +533,7 @@ def make_h1(hessobj, mo_coeff, mo_occ, chkfile=None, atmlst=None, verbose=None):
     mocc = mo_coeff[:,mo_occ>0]
     dm0 = numpy.dot(mocc, mocc.T) * 2
     hcore_deriv = hessobj.base.nuc_grad_method().hcore_generator(mol)
+    _check_sgx_deriv(hessobj)
     vhfopt = _make_h1_vhfopt(mol, dm0, 'jk')
 
     aoslices = mol.aoslice_by_atom()
@@ -807,7 +811,13 @@ def gen_hop(hobj, mo_energy=None, mo_coeff=None, mo_occ=None, verbose=None):
     return h_op, hdiag
 
 
-def _sgx_response_scf(mf, level, auxbasis=None):
+def _aug_etb(mol):
+    '''df.aug_etb(mol), without its lines on the exponents of each element'''
+    from pyscf.df import addons
+    with lib.temporary_env(mol, verbose=min(mol.verbose, logger.NOTE)):
+        return addons.aug_etb(mol)
+
+def _sgx_response_scf(mf, level, auxbasis=None, log_label='CPHF response'):
     '''A copy of the SCF object mf whose J and K, and so those of its response
     function, are direct SCF's J (auxbasis None) or RI-J in the fitting basis
     auxbasis ('aug_etb': df.aug_etb(mol)), and SGX's K on grid level level, the
@@ -820,8 +830,7 @@ def _sgx_response_scf(mf, level, auxbasis=None):
         mf_sgx = rijcosx(mf)
     else:
         if isinstance(auxbasis, str) and auxbasis.lower().replace('-', '_') == 'aug_etb':
-            from pyscf.df import addons
-            auxbasis = addons.aug_etb(mf.mol)
+            auxbasis = _aug_etb(mf.mol)
         mf_sgx = rijcosx(mf, auxbasis=auxbasis)
     sgx = mf_sgx.with_df
     if auxbasis is None:
@@ -832,9 +841,75 @@ def _sgx_response_scf(mf, level, auxbasis=None):
     # the state of an SCF that this copy does not run
     mf_sgx._nsteps_direct = 0
     mf_sgx._in_scf = False
-    logger.info(mf, 'CPHF response with %s and SGX K on grid level %d, %d points',
-                'direct J' if auxbasis is None else 'RI-J', level, sgx.grids.weights.size)
+    if log_label is not None:
+        logger.info(mf, '%s with %s and SGX K on grid level %d, %d points', log_label,
+                    'direct J' if auxbasis is None else 'RI-J', level, sgx.grids.weights.size)
     return mf_sgx
+
+def _sgx_deriv_k(hessobj, mos_occ, omega, alpha, hyb, with_ek=True, with_ao=False):
+    '''The exchange terms of HessianBase.sgx_deriv for the occupied orbitals mos_occ of each spin
+    (one array for a restricted reference): (ek, kocc, kao) of sgx.sgx_hess.get_k_deriv on the SGX
+    grid of level hessobj.sgx_deriv_level, for the exchange hyb/r12 + (alpha - hyb) erf(omega r12)/r12
+    of a hybrid functional in one evaluation, for all atoms.
+
+    partial_hess_elec takes ek and make_h1 the products kocc with the occupied orbitals, which one
+    pass over the integrals makes together: the kocc of a call with ek are kept on hessobj for the
+    next call without ek for the same orbitals, grid level and exchange (hess_elec calls
+    partial_hess_elec, then make_h1). With with_ao: kao, the AO matrices, in place of kocc.'''
+    from pyscf.sgx import sgx_hess
+    mf = hessobj.base
+    level = hessobj.sgx_deriv_level
+    key = (level, omega, alpha, hyb) + tuple(c.shape for c in mos_occ)
+    kept = hessobj.__dict__.pop('_sgx_deriv_kept', None)
+    if (not with_ek and not with_ao and kept is not None and kept[0] == key
+            and all(numpy.array_equal(a, b) for a, b in zip(kept[1], mos_occ))):
+        return None, kept[2], None
+    kept = None
+    sgx = _sgx_response_scf(mf, level, log_label=None).with_df
+    logger.info(hessobj, 'Exchange derivative terms at fixed orbitals by SGX on grid level %d, %d points',
+                level, sgx.grids.weights.size)
+    kwargs = dict(with_ek=with_ek, with_kocc=not with_ao, with_ao=with_ao,
+                  max_memory=mf.max_memory, verbose=hessobj.verbose)
+    if omega == 0 or alpha == hyb:
+        # one operator, hyb / r12
+        out = sgx_hess.get_k_deriv(sgx, mos_occ, **kwargs)
+        ek, kocc, kao = [None if v is None else
+                         (v * hyb if isinstance(v, numpy.ndarray) else [u * hyb for u in v])
+                         for v in out]
+    else:
+        ek, kocc, kao = sgx_hess.get_k_deriv(sgx, mos_occ, omega, (hyb, alpha - hyb), **kwargs)
+    if with_ek and kocc is not None:
+        hessobj._sgx_deriv_kept = (key, [numpy.array(c) for c in mos_occ], kocc)
+    return ek, kocc, kao
+
+def _rij_deriv_j(hessobj, dm, with_ej=True, with_vj=True, vj_out=None):
+    '''The Coulomb terms of HessianBase.sgx_deriv_auxbasis for the total density dm: (ej, vj) of
+    df.hessian.rij.get_j_deriv in that fitting basis, for all atoms. None, with a warning, where
+    the J-engine does not take the molecule (Cartesian functions, very high angular momenta):
+    the caller then computes the exact terms.'''
+    from pyscf.df import addons
+    from pyscf.df.hessian import rij
+    mol = hessobj.mol
+    auxbasis = hessobj.sgx_deriv_auxbasis
+    if isinstance(auxbasis, str) and auxbasis.lower().replace('-', '_') == 'aug_etb':
+        auxbasis = _aug_etb(mol)
+    try:
+        auxmol = addons.make_auxmol(mol, auxbasis)
+        out = rij.get_j_deriv(mol, auxmol, dm, getattr(hessobj.base, 'direct_scf_tol', 1e-13),
+                              with_ej, with_vj, vj_out, hessobj.verbose)
+    except NotImplementedError as e:
+        logger.warn(hessobj, 'sgx_deriv_auxbasis is not used, the Coulomb derivative terms are '
+                    'the exact ones: %s', e)
+        return None
+    logger.info(hessobj, 'Coulomb derivative terms at fixed orbitals by RI-J, %d auxiliary functions',
+                auxmol.nao)
+    return out
+
+def _check_sgx_deriv(hessobj):
+    '''HessianBase.sgx_deriv is implemented for RKS and UKS with the four-index integrals'''
+    if hessobj.sgx_deriv:
+        raise NotImplementedError('sgx_deriv for the Hessian of %s: it is implemented for RKS and '
+                                  'UKS without density fitting' % hessobj.base.__class__.__name__)
 
 @contextlib.contextmanager
 def _without_semi_direct(mf, nset):
@@ -893,10 +968,35 @@ class HessianBase(lib.StreamObject):
     # calls. Quantities linear in the CPHF solution need a tighter tol than
     # the Hessian does (pyscf.eph keeps cphf.solve).
     cphf_residual_tol = 1e-4
+    # Seminumerical exchange for the exchange terms at fixed orbitals of a hybrid
+    # functional's Hessian: the second derivatives of the exchange energy and
+    # the exchange part of the Fock matrix derivatives, in place of the
+    # derivatives of the four-index integrals (sgx.sgx_hess), on SGX's grid of
+    # level sgx_deriv_level. The SCF and its orbitals are untouched; RKS and UKS
+    # without density fitting. Independent of sgx_response, which approximates
+    # the response of the CPHF. The error is that of the quadrature and falls
+    # with the level: at def2-TZVPD on level 2, frequencies within 0.14 cm^-1
+    # (rms 0.02 to 0.04) for a 16-atom radical and two saddle points; for one
+    # of these 0.13, 0.016 and 0.001 cm^-1 on levels 3, 4 and 5. Level 1 is too
+    # coarse (3.3 cm^-1 for a torsion at 55 cm^-1). A level costs about twice
+    # the one below it.
+    sgx_deriv = False
+    sgx_deriv_level = 2
+    # The Coulomb terms at fixed orbitals under sgx_deriv: None for the exact
+    # ones, or the fitting basis of RI-J (df.hessian.rij), 'aug_etb' for
+    # df.aug_etb(mol). They then cost a small fraction of the exact ones (the
+    # same radical: 7 s for 117 s). The error is that of the fit: use a basis
+    # made for the orbital basis or an even-tempered one, not a small
+    # universal J-fitting basis (def2-universal-jfit: 1.3 to 4.9 cm^-1 on
+    # three small molecules, aug_etb 0.04 to 0.06). With aug_etb and level 2
+    # the frequencies of those molecules and of caffeine stay within
+    # 0.2 cm^-1 of the exact Hessian's (rms 0.03 to 0.05).
+    sgx_deriv_auxbasis = None
 
     _keys = {
         'mol', 'base', 'atmlst', 'de', 'max_cycle', 'level_shift',
-        'sgx_response', 'sgx_response_level', 'sgx_response_auxbasis', 'cphf_residual_tol'
+        'sgx_response', 'sgx_response_level', 'sgx_response_auxbasis', 'cphf_residual_tol',
+        'sgx_deriv', 'sgx_deriv_level', 'sgx_deriv_auxbasis',
     }
 
     def __init__(self, scf_method):

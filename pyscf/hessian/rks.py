@@ -75,11 +75,28 @@ def partial_hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
     omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, spin=mol.spin)
     hybrid = ni.libxc.is_hybrid_xc(mf.xc)
 
+    # the exchange terms by seminumerical exchange (HessianBase.sgx_deriv), the Coulomb term by
+    # RI-J (sgx_deriv_auxbasis)
+    sgx_deriv = hybrid and hessobj.sgx_deriv
+    ej_rij = None
+    if hessobj.sgx_deriv and hessobj.sgx_deriv_auxbasis is not None:
+        ej_rij = rhf_hess._rij_deriv_j(hessobj, dm0, with_vj=False)
+        t1 = log.timer_debug1('RI-J Coulomb term', *t1)
     de2, ej, ek = rhf_hess._partial_hess_ejk(hessobj, mo_energy, mo_coeff, mo_occ,
                                              atmlst, max_memory, verbose,
-                                             with_k=hybrid)
-    de2 += ej - hyb * ek  # (A,B,dR_A,dR_B)
-    if hybrid and omega != 0:
+                                             with_k=hybrid and not sgx_deriv,
+                                             with_j=ej_rij is None)
+    if ej_rij is not None:
+        ej = ej_rij[0][numpy.ix_(atmlst, atmlst)]
+    if sgx_deriv:
+        t1 = (logger.process_clock(), logger.perf_counter())
+        # for the density of one spin, half of the two equal spins' sum
+        ek = rhf_hess._sgx_deriv_k(hessobj, [mocc], omega, alpha, hyb)[0]
+        de2 += ej - 2 * ek[numpy.ix_(atmlst, atmlst)]
+        t1 = log.timer_debug1('seminumerical exchange terms', *t1)
+    else:
+        de2 += ej - hyb * ek  # (A,B,dR_A,dR_B)
+    if hybrid and omega != 0 and not sgx_deriv:
         ek_lr = rhf_hess._partial_hess_2e(mol, None, [dm0], 1, atmlst, with_j=False,
                                           omega=omega, verbose=log)[1]
         de2 -= (alpha - hyb) * ek_lr
@@ -149,15 +166,28 @@ def make_h1(hessobj, mo_coeff, mo_occ, chkfile=None, atmlst=None, verbose=None, 
         _get_vnlc_deriv1(hessobj, mo_coeff, mo_occ, max_memory, out=h1ao, occ_out=h1occ)
 
     aoslices = mol.aoslice_by_atom()
-    vhfopt = rhf_hess._make_h1_vhfopt(mol, dm0, 'jk' if hybrid else 'j')
-    if hybrid and omega != 0:
+    # the exchange part by seminumerical exchange (HessianBase.sgx_deriv), the Coulomb part by
+    # RI-J (sgx_deriv_auxbasis)
+    sgx_deriv = hybrid and hessobj.sgx_deriv
+    exact_k = hybrid and not sgx_deriv
+    exact_j = True
+    if hessobj.sgx_deriv and hessobj.sgx_deriv_auxbasis is not None:
+        exact_j = rhf_hess._rij_deriv_j(hessobj, dm0, with_ej=False, vj_out=[h1ao]) is None
+    if exact_j:
+        vhfopt = rhf_hess._make_h1_vhfopt(mol, dm0, 'jk' if exact_k else 'j')
+    if exact_k and omega != 0:
         with mol.with_range_coulomb(omega):
             vhfopt_lr = rhf_hess._make_h1_vhfopt(mol, dm0, 'k')
-    prog = logger.Progress(hessobj, 'J and K Fock matrix derivatives', len(atmlst), 'atoms')
+    prog = logger.Progress(hessobj, 'J and K Fock matrix derivatives' if exact_k else
+                           'J Fock matrix derivatives' if exact_j else
+                           'core Hamiltonian derivatives', len(atmlst), 'atoms')
     for i0, ia in enumerate(prog.items(atmlst)):
+        if not exact_j:
+            h1ao[ia] += hcore_deriv(ia)
+            continue
         shl0, shl1, p0, p1 = aoslices[ia]
         shls_slice = (shl0, shl1) + (0, mol.nbas)*3
-        if hybrid:
+        if exact_k:
             vj1, vj2, vk1, vk2 = \
                     rhf_hess._get_jk(mol, 'int2e_ip1', 3, 's2kl',
                                      ['ji->s2kl', -dm0[:,p0:p1],  # vj1
@@ -186,6 +216,17 @@ def make_h1(hessobj, mo_coeff, mo_occ, chkfile=None, atmlst=None, verbose=None, 
 
         h1ao[ia] += veff + veff.transpose(0,2,1)
         h1ao[ia] += hcore_deriv(ia)
+
+    if sgx_deriv:
+        # - d K[D]/dR for the density D of one spin, 1/2 of that of dm0
+        _, kocc, kao = rhf_hess._sgx_deriv_k(hessobj, [mocc], omega, alpha, hyb, with_ek=False,
+                                             with_ao=not _split)
+        for ia in atmlst:
+            if _split:
+                h1occ[ia] -= kocc[0][ia]
+            else:
+                h1ao[ia] -= kao[0][ia]
+        kocc = kao = None
 
     if _split:
         return h1ao, h1occ

@@ -98,12 +98,13 @@ def hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
 
 def partial_hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
                       atmlst=None, max_memory=4000, verbose=None):
+    rhf_hess._check_sgx_deriv(hessobj)
     e1, ej, ek = _partial_hess_ejk(hessobj, mo_energy, mo_coeff, mo_occ,
                                    atmlst, max_memory, verbose, True)
     return e1 + ej - ek  # (A,B,dR_A,dR_B)
 
 def _partial_hess_ejk(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
-                      atmlst=None, max_memory=4000, verbose=None, with_k=True):
+                      atmlst=None, max_memory=4000, verbose=None, with_k=True, with_j=True):
     log = logger.new_logger(hessobj, verbose)
     time0 = t1 = (logger.process_clock(), logger.perf_counter())
 
@@ -128,8 +129,8 @@ def _partial_hess_ejk(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
     s1aa, s1ab, s1a = rhf_hess.get_ovlp(mol)
 
     # Skip the K-type contractions when no exact exchange is needed (with_k=False)
-    ej, ek = rhf_hess._partial_hess_2e(mol, dm0, [dm0a, dm0b], 2, atmlst, with_k=with_k,
-                                       verbose=log)
+    ej, ek = rhf_hess._partial_hess_2e(mol, dm0, [dm0a, dm0b], 2, atmlst, with_j=with_j,
+                                       with_k=with_k, verbose=log)
     t1 = log.timer_debug1('two-electron terms', *t1)
 
     aoslices = mol.aoslice_by_atom()
@@ -171,6 +172,7 @@ def make_h1(hessobj, mo_coeff, mo_occ, chkfile=None, atmlst=None, verbose=None):
     # J depends on the total density only
     dm0 = dm0a + dm0b
     hcore_deriv = hessobj.base.nuc_grad_method().hcore_generator(mol)
+    rhf_hess._check_sgx_deriv(hessobj)
 
     aoslices = mol.aoslice_by_atom()
     vhfopt = rhf_hess._make_h1_vhfopt(mol, [dm0, dm0a, dm0b], 'jk')
