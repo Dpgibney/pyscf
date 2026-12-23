@@ -1343,7 +1343,9 @@ def _get_k_only_many(sgx, dms, hermi, direct_scf_tol, factors=None):
         for gv in gvs:
             gv *= weights[:,None]
         add_k(ao, ao_on, gvs)
-        gvs = ao = None
+        # gv too: the loop's variable would keep the last G until the next
+        # block has made its F and G, half as much again as a block is given
+        gvs = gv = ao = None
         t5 = time.perf_counter()
         t_ao += t2 - t1
         t_f += t3 - t2

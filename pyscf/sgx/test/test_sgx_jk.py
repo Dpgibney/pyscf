@@ -427,6 +427,43 @@ class ManyDensities(unittest.TestCase):
         # too few densities in all
         self.assertIsNone(sgx_obj.get_k_mo([a[0][:3], a[1][:4]], mocc, mo_coeff))
 
+    def test_many_dms_block_memory(self):
+        # F and G of a block of points are released before the next block
+        # makes its own: the peak of numpy's allocations (tracemalloc) over
+        # blocks of one batch of points each. A reference kept across blocks
+        # holds one more array of a block.
+        import tracemalloc
+        mol = gto.M(atom=WATER_CLUSTER, basis='def2-svp', verbose=0)
+        nao = mol.nao
+        nset = 64
+        numpy.random.seed(4)
+        dms = numpy.random.rand(nset, nao, nao) - .5
+        dms = dms + dms.transpose(0,2,1)
+        mf = dft.RKS(mol, xc='b3lyp').RIJCOSX()
+        sgx_obj = mf.with_df
+        sgx_obj.build(level=1)
+        mf._nsteps_direct = 0
+        mf._in_scf = False
+        sgx_jk._require_pjs(sgx_obj, 1e-13)
+        # nothing left under max_memory: blocks of SGX_BLKSIZE points
+        sgx_obj._pjs_data.max_memory = 0
+        blksize = sgx_obj._pjs_data.get_loop_data(nset=nset, with_pair_mask=False)[-1]
+        self.assertEqual(blksize, sgx_jk.SGX_BLKSIZE)
+        self.assertGreater(sgx_obj.grids.weights.size, 3 * blksize)
+        tracemalloc.start()
+        try:
+            vk = sgx_jk._get_k_only_many(sgx_obj, dms, 1, 1e-13)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(vk.shape, dms.shape)
+        # F and G [points, nao, nset] of a block, beside the densities and K in
+        # the layout of the products, [nao, nao, nset] each
+        block = blksize * nao * nset * 8
+        held = 2 * nao**2 * nset * 8
+        self.assertGreater(peak, held + 1.5 * block)
+        self.assertLess(peak, held + 2.5 * block)
+
 if __name__ == "__main__":
     print("Full Tests for sgx_jk")
     unittest.main()
