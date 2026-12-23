@@ -127,6 +127,25 @@ class KnownValues(unittest.TestCase):
         h1j = hobj.make_h1(mf.mo_coeff, mf.mo_occ)
         self.assertLess(abs(numpy.array(h1j) - numpy.array(h1)).max(), 1e-3)
 
+    def test_auxbasis_keyword(self):
+        # 'aug_etb' is df.hessian.rij.aug_etb_deriv, the even-tempered basis with
+        # the functions of the density's derivative. H + H2, whose atoms have
+        # no neighbour with more fitting functions: with df.aug_etb itself the
+        # bending mode is 1 cm^-1 low
+        mol1 = gto.M(atom='H 0 0 -0.93; H 0 0 0; H 0 0 0.93', basis='def2-tzvp',
+                     spin=1, verbose=0)
+        mf = dft.UKS(mol1, xc='wb97x')
+        mf.grids.level = 1
+        mf.run(conv_tol=1e-11)
+        h0 = mf.Hessian().kernel()
+        hobj = mf.Hessian()
+        hobj.sgx_deriv = True
+        for auxbasis in ('aug_etb', 'AUG-ETB'):
+            hobj.sgx_deriv_auxbasis = auxbasis
+            self.assertLess(abs(hobj.kernel() - h0).max(), 1e-6)
+        hobj.sgx_deriv_auxbasis = df.aug_etb(mol1)
+        self.assertGreater(abs(hobj.kernel() - h0).max(), 2e-5)
+
     def test_grid_response_and_solvent(self):
         mf = dft.RKS(mol, xc='wb97x').PCM()
         mf.grids.level = 1

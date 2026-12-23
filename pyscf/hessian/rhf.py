@@ -884,15 +884,16 @@ def _sgx_deriv_k(hessobj, mos_occ, omega, alpha, hyb, with_ek=True, with_ao=Fals
 
 def _rij_deriv_j(hessobj, dm, with_ej=True, with_vj=True, vj_out=None):
     '''The Coulomb terms of HessianBase.sgx_deriv_auxbasis for the total density dm: (ej, vj) of
-    df.hessian.rij.get_j_deriv in that fitting basis, for all atoms. None, with a warning, where
-    the J-engine does not take the molecule (Cartesian functions, very high angular momenta):
-    the caller then computes the exact terms.'''
+    df.hessian.rij.get_j_deriv in that fitting basis ('aug_etb': rij.aug_etb_deriv(mol)), for all
+    atoms. None, with a warning, where the J-engine does not take the molecule (Cartesian
+    functions, very high angular momenta): the caller then computes the exact terms.'''
     from pyscf.df import addons
     from pyscf.df.hessian import rij
     mol = hessobj.mol
     auxbasis = hessobj.sgx_deriv_auxbasis
     if isinstance(auxbasis, str) and auxbasis.lower().replace('-', '_') == 'aug_etb':
-        auxbasis = _aug_etb(mol)
+        # the even-tempered basis with the functions of the density's derivative
+        auxbasis = rij.aug_etb_deriv(mol)
     try:
         auxmol = addons.make_auxmol(mol, auxbasis)
         out = rij.get_j_deriv(mol, auxmol, dm, getattr(hessobj.base, 'direct_scf_tol', 1e-13),
@@ -1001,14 +1002,19 @@ class HessianBase(lib.StreamObject):
     sgx_deriv = False
     sgx_deriv_level = 2
     # The Coulomb terms at fixed orbitals under sgx_deriv: None for the exact
-    # ones, or the fitting basis of RI-J (df.hessian.rij), 'aug_etb' for
-    # df.aug_etb(mol). They then cost a small fraction of the exact ones (the
-    # same radical: 7 s for 117 s). The error is that of the fit: use a basis
-    # made for the orbital basis or an even-tempered one, not a small
-    # universal J-fitting basis (def2-universal-jfit: 1.3 to 4.9 cm^-1 on
-    # three small molecules, aug_etb 0.04 to 0.06). With aug_etb and level 2
-    # the frequencies of those molecules and of caffeine stay within
-    # 0.2 cm^-1 of the exact Hessian's (rms 0.03 to 0.05).
+    # ones, or the fitting basis of RI-J (df.hessian.rij). 'aug_etb' is
+    # df.hessian.rij.aug_etb_deriv(mol): the even-tempered basis of df.aug_etb
+    # with the functions that the derivative of the density takes, which the
+    # second derivatives need. The terms then cost a small fraction of the
+    # exact ones (the same radical: 14 s for 117 s). The error is that of the
+    # fit: 0.002 to 0.04 cm^-1 on four small molecules with 'aug_etb'. Not
+    # df.aug_etb(mol) itself (0.04 to 0.10 cm^-1 on three of them, and 1.2 on
+    # H + H2 with def2-TZVP, whose atoms have no neighbour with more
+    # functions), and not a small universal J-fitting basis
+    # (def2-universal-jfit: 1.3 to 4.9 cm^-1). With 'aug_etb' and level 2 the
+    # frequencies of the radical, of caffeine and of two saddle points
+    # (def2-TZVPD, SMD water) stay within 0.15 cm^-1 of those of the Hessian
+    # with the exact terms (rms 0.02 to 0.04).
     sgx_deriv_auxbasis = None
 
     _keys = {

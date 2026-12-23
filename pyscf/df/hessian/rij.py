@@ -37,6 +37,10 @@ pairs of such shells, without an (ij|P) array. The blocks of the second
 derivatives of one atom with itself follow from translational invariance,
 which leaves only the terms with the two derivatives on different
 functions: no second derivatives of a function are needed.
+
+The last term of E_J^xy is the Coulomb energy of the fitted derivative of the
+density, so the auxiliary basis has to fit that derivative as well as the
+density: aug_etb_deriv below.
 '''
 
 import ctypes
@@ -45,6 +49,7 @@ import scipy.linalg
 from pyscf import gto
 from pyscf import lib
 from pyscf.lib import logger
+from pyscf.df import addons
 from pyscf.df import df_jk
 from pyscf.df.grad import rhf as df_grad_rhf
 
@@ -86,6 +91,60 @@ def _drv_many(npass, out, dms, cfit, pairs, qpair, cutoff, ao_loc, atm, bas, env
     if err != 0:
         raise NotImplementedError('angular momentum beyond the J-engine')
     return out
+
+
+def aug_etb_deriv(mol, beta=None):
+    '''The even-tempered auxiliary basis of df.aug_etb(mol, beta) (beta None:
+    its default) with the functions that the derivative of the density takes.
+
+    df.aug_etb gives the angular momentum L of an element the exponents of the
+    products of two of its AOs that reach L. The nuclear derivative of such a
+    product has components of L+1 with the same exponents, and the second
+    derivatives of E_J hold the Coulomb energy of the fitted derivative,
+    r^x^T V^-1 r^y: what the basis misses of the derivative lowers the
+    Hessian by the self-repulsion of that residual. So here each L has the
+    exponents of L-1 as well, and there is one more L, with those of the
+    highest: 1.7 to 1.8 times the functions of a molecule with heavy atoms,
+    2.2 to 2.3 times those of hydrogen.
+
+    It matters most where an atom has no neighbour with more functions. A
+    molecule of hydrogen atoms alone, H + H2 at its saddle point with
+    def2-TZVP (wB97M-V): the bending mode 1.20 cm^-1 low with df.aug_etb as
+    the fitting basis of the Coulomb terms, 0.002 cm^-1 off with this one
+    (0.22 with the exponents but not the higher L, 1.12 with the higher L
+    alone); with def2-TZVPD 0.17 and 0.003. Water dimer, formamide and PClH2
+    with def2-TZVPD: 0.06, 0.10 and 0.04 cm^-1 with df.aug_etb, 0.014, 0.04
+    and 0.002 with this one. A 16-atom radical with def2-TZVPD: 3611
+    functions for 2066, the two calls of get_j_deriv for a Hessian in 13.5 s
+    for 7.6 s on 8 cores, their largest errors 2.6e-6 for 1.2e-5 (second
+    derivatives) and 2.0e-6 for 1.1e-5 (derivative of J between occupied and
+    virtual orbitals).
+    '''
+    if beta is None:
+        beta = addons.aug_etb.__defaults__[0]
+    log_beta = numpy.log(beta)
+    basis = {}
+    for symb in {a[0] for a in mol._atom}:
+        if symb in mol._basis:
+            ao_basis = mol._basis[symb]
+        else:
+            ao_basis = mol._basis[addons._rm_digit(symb)]
+        etb = addons._aug_etb_element(gto.charge(symb), ao_basis, beta)
+        if not etb:
+            raise RuntimeError(f'Failed to generate even-tempered auxbasis for {symb}')
+        emin = {l: e for l, n, e, _ in etb}
+        emax = {l: e * beta**(n - 1) for l, n, e, _ in etb}
+        wide = []
+        for l in range(max(emin) + 2):
+            ls = [k for k in (l - 1, l) if k in emin]
+            if ls:
+                e0 = min(emin[k] for k in ls)
+                e1 = max(emax[k] for k in ls)
+                # the exponents e0 beta^i up to e1 or the first beyond it
+                n = int(numpy.ceil(numpy.log(e1 / e0) / log_beta - 1e-8)) + 1
+                wide.append((l, n, e0, beta))
+        basis[symb] = gto.expand_etbs(wide)
+    return basis
 
 
 def _deriv_rows(v, idx_up, idx_down, fac_down, x):

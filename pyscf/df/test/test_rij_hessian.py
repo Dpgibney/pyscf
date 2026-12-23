@@ -15,8 +15,9 @@
 
 import unittest
 import numpy
-from pyscf import gto, dft, df, lib
+from pyscf import gto, scf, dft, df, lib
 from pyscf.df.hessian import rij
+from pyscf.hessian import rhf as rhf_hess
 
 
 def setUpModule():
@@ -116,6 +117,38 @@ class KnownValues(unittest.TestCase):
         ej0, vj0 = finite_difference(mol1, dm1, aux)
         self.assertAlmostEqual(abs(vj - vj0).max(), 0, 8)
         self.assertAlmostEqual(abs(ej - ej0).max(), 0, 8)
+
+    def test_aug_etb_deriv(self):
+        # H + H2: no atom has a neighbour with more fitting functions than its
+        # own. The second derivatives hold the Coulomb energy of the fitted
+        # derivative of the density, which the functions of df.aug_etb do not
+        # span: they are too low
+        mol1 = gto.M(atom='H 0 0 -0.93; H 0 0 0; H 0.05 0 0.95', basis='def2-tzvp',
+                     spin=1, verbose=0)
+        dm1 = scf.UHF(mol1).run(conv_tol=1e-10).make_rdm1().sum(axis=0)
+        ej0 = rhf_hess._partial_hess_2e(mol1, dm1, [dm1], 1, range(mol1.natm), with_k=False)[0]
+
+        def nshl(aux):
+            return [sum(1 for b in aux['H'] if b[0] == l) for l in range(5)]
+        aux0 = df.aug_etb(mol1)
+        aux1 = rij.aug_etb_deriv(mol1)
+        # each angular momentum with the exponents of the one below, and one more
+        n0 = nshl(aux0)
+        self.assertEqual(n0[3:], [0, 0])
+        self.assertEqual(nshl(aux1), [n0[0], n0[0], n0[1], n0[2], 0])
+        err = []
+        for aux in (aux0, aux1):
+            ej = rij.get_j_deriv(mol1, df.addons.make_auxmol(mol1, aux), dm1, with_vj=False)[0]
+            err.append(ej - ej0)
+        self.assertGreater(abs(err[0]).max(), 2e-5)
+        self.assertLess(err[0].flat[abs(err[0]).argmax()], 0)
+        self.assertLess(abs(err[1]).max(), 2e-7)
+        # the ratio of the exponents
+        n1 = nshl(rij.aug_etb_deriv(mol1, 1.6))
+        self.assertGreater(n1[1], n0[0])
+        self.assertEqual(n1[4], 0)
+        # a basis for every element of the molecule
+        self.assertEqual(set(rij.aug_etb_deriv(mol)), {'O', 'H'})
 
     def test_cart(self):
         mol1 = mol.copy()
