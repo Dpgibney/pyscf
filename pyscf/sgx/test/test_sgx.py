@@ -350,6 +350,36 @@ class KnownValues(unittest.TestCase):
             de2 = mf.Gradients().set(verbose=0).kernel()
         self.assertAlmostEqual(abs(de - de2).max(), 0, 9)
 
+    def test_veff_no_change(self):
+        # get_veff with the density of vhf_last itself (the same array): its J and K,
+        # none built; another array of that density is an incremental build as before
+        import numpy
+        from pyscf.df import df_jk
+        mol = gto.M(atom='O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587', basis='def2-svp', verbose=0)
+        molu = gto.M(atom='N 0 0 0.1420; H 0 0.8010 -0.4970; H 0 -0.8010 -0.4970',
+                     basis='def2-svp', spin=1, verbose=0)
+        def no_build(*args, **kwargs):
+            raise AssertionError('a J or K build')
+        for mf in (dft.RKS(mol, xc='b3lyp').RIJCOSX(), dft.RKS(mol, xc='wb97x').RIJCOSX(),
+                   dft.RKS(mol, xc='pbe').RIJCOSX(), dft.UKS(molu, xc='wb97x').RIJCOSX(),
+                   dft.UKS(molu, xc='pbe0').RIJCOSX(), dft.UKS(molu, xc='pbe').RIJCOSX()):
+            mf.build()
+            dm = mf.get_init_guess()
+            v0 = mf.get_veff(mf.mol, dm)
+            with lib.temporary_env(type(mf.with_df), get_jk=no_build):
+                with lib.temporary_env(df_jk, get_j=no_build):
+                    v1 = mf.get_veff(mf.mol, dm, dm_last=dm, vhf_last=v0)
+                    self.assertRaises(AssertionError, mf.get_veff, mf.mol, dm,
+                                      dm_last=numpy.array(dm), vhf_last=v0)
+            self.assertAlmostEqual(abs(v1 - v0).max(), 0, 12)
+            self.assertAlmostEqual(v1.exc, v0.exc, 12)
+            self.assertAlmostEqual(v1.ecoul, v0.ecoul, 12)
+            self.assertAlmostEqual(abs(v1.vj - v0.vj).max(), 0, 14)
+            self.assertTrue(v1.vj is not v0.vj)
+            if v0.vk is not None:
+                self.assertAlmostEqual(abs(v1.vk - v0.vk).max(), 0, 14)
+            self.assertAlmostEqual(mf.energy_tot(dm, vhf=v1), mf.energy_tot(dm, vhf=v0), 11)
+
     def test_grad_k_blocks(self):
         # the K gradient in several blocks of the grid, the last one smaller, as in one:
         # the arrays of a block are released at its end

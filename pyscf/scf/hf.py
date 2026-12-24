@@ -1729,6 +1729,12 @@ class SCF(lib.StreamObject):
             and for DFT the grids of levels two_level_grids_level and
             two_level_nlcgrids_level (1 and 0). The solution is this model's
             own, to conv_tol and conv_tol_grad. Default is False
+        two_level_solvent_fit : bool
+            With two_level and a solvent model (PCM, SMD): the cheap model made
+            for this one takes the solvent's surface terms from its Coulomb
+            fit, within the J build, in place of two passes over the surface
+            integrals per Fock build. The terms of this model, and so the
+            solution, are the exact ones. Default is True
         DIIS : DIIS class
             The class to generate diis object.  It can be one of
             diis.SCF_DIIS, diis.ADIIS, diis.EDIIS, diis.ADIIS_CDIIS.
@@ -1811,6 +1817,7 @@ class SCF(lib.StreamObject):
     two_level_auxbasis = getattr(__config__, 'scf_hf_SCF_two_level_auxbasis', 'aug_etb')
     two_level_conv_factor = 100
     two_level_micro_cycles = 20
+    two_level_solvent_fit = getattr(__config__, 'scf_hf_SCF_two_level_solvent_fit', True)
     disp = None  # for DFT-D3 and DFT-D4
 
     # To avoid diis pollution from previous run, self.diis should not be
@@ -1838,6 +1845,7 @@ class SCF(lib.StreamObject):
         'sap_basis', 'pre_scf_conv_tol', 'pre_scf_grids_level', 'pre_scf_fit',
         'two_level', 'two_level_scf', 'two_level_grids_level', 'two_level_nlcgrids_level',
         'two_level_auxbasis', 'two_level_conv_factor', 'two_level_micro_cycles',
+        'two_level_solvent_fit',
         'DIIS', 'diis', 'diis_space', 'diis_damp', 'diis_start_cycle',
         'diis_file', 'diis_space_rollback', 'damp', 'level_shift',
         'direct_scf', 'direct_scf_tol', 'semi_direct', 'conv_check', 'callback',

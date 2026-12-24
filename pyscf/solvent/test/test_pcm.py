@@ -541,6 +541,100 @@ class FittedSurfaceTerms(unittest.TestCase):
         mfc = dft.RKS(molc, xc='pbe').RIJCOSX().PCM()
         self.assertIsNone(pcm.fitted_surface_terms(mfc.with_solvent, mfc))
 
+    def test_two_level_scf(self):
+        # The cheap model of a two-level SCF takes the surface terms from its Coulomb
+        # fit: the exact surface integrals are evaluated in the model's own builds
+        # only (two passes each), the solution is the model's with its exact terms,
+        # and its solvent object ends with the charges of its own last build
+        from pyscf import lib
+        mol = self.mol
+        molu = gto.M(atom='N 0 0 0.1420; H 0 0.8010 -0.4970; H 0 -0.8010 -0.4970',
+                     basis='def2-svp', spin=1, verbose=0)
+        calls = []
+        grids_dot = pcm._int1e_grids_dot
+        def counted(*args, **kwargs):
+            calls.append(1)
+            return grids_dot(*args, **kwargs)
+        def exact(method, mol, xc, uks):
+            mf = (dft.UKS if uks else dft.RKS)(mol, xc=xc)
+            if method == 'SMD':
+                mf = mf.SMD()
+                mf.with_solvent.solvent = 'water'
+            else:
+                mf = mf.PCM()
+                mf.with_solvent.method = method
+            mf.with_solvent.lebedev_order = 11
+            return mf
+        for make in (lambda: self._model('SMD', xc='b3lyp'),
+                     lambda: self._model('IEF-PCM', molu, 'wb97x', True),
+                     lambda: exact('SMD', molu, 'pbe0', True),
+                     lambda: exact('C-PCM', mol, 'wb97x', False)):
+            ref = make().set(conv_tol=1e-11)
+            if hasattr(ref, 'with_df'):
+                ref.with_df.grids_level_energy = None
+            e_ref = ref.kernel()
+            g_ref = ref.Gradients().set(verbose=0).kernel()
+            energies = {}
+            for fit in (True, False):
+                mf = make().set(conv_tol=1e-10, two_level=True, two_level_solvent_fit=fit)
+                if hasattr(mf, 'with_df'):
+                    mf.with_df.grids_level_energy = None
+                del calls[:]
+                with lib.temporary_env(pcm, _int1e_grids_dot=counted):
+                    e = energies[fit] = mf.kernel()
+                self.assertTrue(mf.converged)
+                self.assertAlmostEqual(e, e_ref, 8)
+                if fit:
+                    self.assertEqual(len(calls), 2 * mf.cycles)
+                else:
+                    self.assertTrue(len(calls) > 2 * mf.cycles)
+                # the model's solvent object: the exact charges of the density it keeps
+                ws = mf.with_solvent
+                self.assertIsInstance(ws, pcm.PCM)
+                q = ws._intermediates['q_sym'].copy()
+                ws._get_vind(ws._intermediates['dm'])
+                self.assertAlmostEqual(abs(ws._intermediates['q_sym'] - q).max(), 0, 12)
+                g = mf.Gradients().set(verbose=0).kernel()
+                self.assertAlmostEqual(abs(g - g_ref).max(), 0, 5)
+            self.assertAlmostEqual(energies[True], energies[False], 8)
+
+    def test_released_after_scf(self):
+        # The cheap model's surface terms, with their integrals, go when the SCF that
+        # made them returns, without a cyclic collection: nothing that a Fock build
+        # leaves behind refers to them (with a range-separated functional the SGX
+        # object makes a twin of itself during the first build, which stays)
+        import gc
+        import weakref
+        from pyscf import lib
+        molu = gto.M(atom='N 0 0 0.1420; H 0 0.8010 -0.4970; H 0 -0.8010 -0.4970',
+                     basis='def2-svp', spin=1, verbose=0)
+        made = []
+        fitted_surface_terms = pcm.fitted_surface_terms
+        def recorded(*args):
+            fitted = fitted_surface_terms(*args)
+            if fitted is not None:
+                made.append(weakref.ref(fitted))
+            return fitted
+        def exact():
+            mf = dft.UKS(molu, xc='wb97x').PCM()
+            mf.with_solvent.lebedev_order = 11
+            return mf
+        # a model that shares its SGX object with the cheap model, and one with exact J
+        # and K, whose cheap model has an SGX object of its own
+        for make in (lambda: self._model('SMD', molu, 'wb97x', True), exact):
+            mf = make().set(two_level=True)
+            del made[:]
+            gc.collect()
+            gc.disable()
+            try:
+                with lib.temporary_env(pcm, fitted_surface_terms=recorded):
+                    mf.kernel()
+                alive = [ref() is not None for ref in made]
+            finally:
+                gc.enable()
+            self.assertTrue(mf.converged)
+            self.assertEqual(alive, [False])
+
 class NamedSolvent(unittest.TestCase):
     def test_solvent_name(self):
         # issue #3413

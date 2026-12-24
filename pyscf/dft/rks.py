@@ -96,16 +96,30 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
     incremental_jk = (ks._eri is None and ks.direct_scf and
                       dm_last is not None and
                       getattr(vhf_last, 'vj', None) is not None)
+    # The density of vhf_last itself (the same array): J and K are vhf_last's and
+    # nothing is built (scf.two_level: one model's potential at the density of the
+    # other's last build, with which it shares the fitted J and K)
+    no_change = incremental_jk and dm_last is dm
     if incremental_jk:
         _dm = numpy.asarray(dm) - numpy.asarray(dm_last)
     else:
         _dm = dm
     if not ni.libxc.is_hybrid_xc(ks.xc):
         vk = None
-        vj = ks.get_j(mol, _dm, hermi)
-        if incremental_jk:
-            vj += vhf_last.vj
+        if no_change:
+            vj = numpy.array(vhf_last.vj)
+        else:
+            vj = ks.get_j(mol, _dm, hermi)
+            if incremental_jk:
+                vj += vhf_last.vj
         vxc += vj
+    elif no_change and getattr(vhf_last, 'vk', None) is not None:
+        vj = numpy.array(vhf_last.vj)
+        vk = numpy.array(vhf_last.vk)
+        vxc += vj - vk * .5
+
+        if ground_state:
+            exc -= numpy.einsum('ij,ji', dm, vk).real * .5 * .5
     else:
         omega, alpha, hyb = ni.rsh_and_hybrid_coeff(ks.xc, spin=mol.spin)
         if omega == 0:

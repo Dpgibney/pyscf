@@ -1096,13 +1096,30 @@ H     0    0.757    0.587'''
         def counted(self, *args):
             calls.append(type(self))
             return energy_on_grid(self, *args)
-        # J and K of the densities: at a reference the cheap model takes those of the
-        # model's own build (an incremental build with no change of the density)
+        # J and K of the densities, which the model and the cheap one share (one SGX
+        # object): each reference takes those of the cheap model's build of its density
+        # (the last build of its SCF, a full one on the final grid, then the last micro
+        # build) and builds none itself, and no J and K of a zero density are built
+        from pyscf.scf import two_level
         dmax = []
         get_jk = type(mf.with_df).get_jk
         def counted_jk(self, dm, *args, **kwargs):
             dmax.append(abs(numpy.asarray(dm)).max())
             return get_jk(self, dm, *args, **kwargs)
+        def count_model_builds(mf):
+            # the J/K builds within each Fock build of the model (the cheap model is
+            # made before the model's get_veff is wrapped)
+            mf.two_level_scf = two_level.cheap_scf(mf)
+            in_model = []
+            get_veff = mf.get_veff
+            def counted_veff(*args, **kwargs):
+                n = len(dmax)
+                v = get_veff(*args, **kwargs)
+                in_model.append(len(dmax) - n)
+                return v
+            mf.get_veff = counted_veff
+            return in_model
+        in_model = count_model_builds(mf)
         with lib.temporary_env(type(mf), _sgx_energy_on_grid=counted):
             with lib.temporary_env(type(mf.with_df), get_jk=counted_jk):
                 e = mf.kernel()
@@ -1110,22 +1127,116 @@ H     0    0.757    0.587'''
         self.assertTrue(mf.converged)
         self.assertEqual(len(calls), 1)
         self.assertEqual(mf.with_df.grids_level_energy, 2)
-        # the cheap model's potential of every reference is at hand (the last build of its
-        # SCF, a full one on the final grid, then the last micro build): none is built
-        self.assertEqual(sum(1 for x in dmax if x == 0), 0)
+        self.assertEqual(in_model, [0] * mf.cycles)
+        self.assertTrue(all(x > 0 for x in dmax))
         # every build of the model on the final SGX grid
         self.assertEqual(mf.with_df.grids.level, mf.with_df.grids_level_f)
-        # without that, it is built at each reference that micro cycles follow, with the J and
-        # K of the model's own build there (an incremental build with no change of the density)
-        from pyscf.scf import two_level
+        # without that, every reference builds its J and K, which the cheap model's
+        # potential there takes (a build with no change of the density: no J and K)
         mf = make()
         mf.two_level = True
         del dmax[:]
+        in_model = count_model_builds(mf)
         with lib.temporary_env(two_level, REUSE_BUILDS=False):
             with lib.temporary_env(type(mf.with_df), get_jk=counted_jk):
                 e = mf.kernel()
         self.assertAlmostEqual(e, e_ref, 8)
-        self.assertEqual(sum(1 for x in dmax if x == 0), mf.cycles - 1)
+        self.assertEqual(in_model, [1] * mf.cycles)
+        self.assertTrue(all(x > 0 for x in dmax))
+
+    def test_two_level_micro_stop(self):
+        # The micro cycles stop by the change of the predicted energy and by the
+        # orbital gradient (MICRO_ETOL, MICRO_GTOL), and go on to the second-order
+        # bound of the energy left (MICRO_E2TOL), by which the reference then passes.
+        # A model that takes J and K from the cheap build may stop short of the bound
+        # where the prediction is trusted with the energy test (MICRO_PRED_REL), in
+        # the micro cycles of its first reference only.
+        from pyscf import dft
+        from pyscf.scf import two_level
+        mol = gto.M(atom='O 0 0 0.12; H 0 0.76 -0.47; H 0 -0.76 -0.47', basis='631g*', verbose=0)
+        energy_left = two_level._energy_left
+        bounds = []
+        def spy(*args):
+            bounds.append(energy_left(*args))
+            return bounds[-1]
+        def run(mf, conv_tol=1e-9, **env):
+            mf.conv_tol = conv_tol
+            mf.two_level = True
+            del bounds[:]
+            with lib.temporary_env(two_level, _energy_left=spy, **env):
+                mf.kernel()
+            self.assertTrue(mf.converged)
+            return list(bounds)
+        def exact():
+            return dft.RKS(mol, xc='b3lyp')
+        def fitted():
+            mf = dft.RKS(mol, xc='b3lyp').RIJCOSX()
+            mf.with_df.grids_level_energy = None
+            return mf
+        e_ref = exact().set(conv_tol=1e-12).kernel()
+        e_rij = fitted().set(conv_tol=1e-12).kernel()
+        for make, shares in ((exact, False), (fitted, True)):
+            mf = make()
+            self.assertEqual(two_level._shares_jk(mf, two_level.cheap_scf(mf)), shares)
+        # thresholds that the first micro cycle meets, far from the bound: what stops
+        # the micro cycles then
+        loose = dict(MICRO_ETOL=1e7, MICRO_GTOL=100.)
+        # exact J and K: the bound, whatever the trust in the prediction; the last
+        # micro cycle and the reference after it are below it
+        for rel in (0, numpy.inf):
+            mf = exact()
+            b = run(mf, conv_tol=1e-11, MICRO_PRED_REL=rel, **loose)
+            self.assertEqual(mf.cycles, 2)
+            self.assertGreater(len(b), 3)
+            self.assertLess(b[-2], two_level.MICRO_E2TOL * mf.conv_tol)
+            self.assertLess(b[-1], mf.conv_tol)
+            self.assertAlmostEqual(mf.e_tot, e_ref, 9)
+        # not asked for: the bound is evaluated at the references only, and the
+        # reference after one micro cycle misses
+        mf = exact()
+        b = run(mf, conv_tol=1e-11, MICRO_E2TOL=None, **loose)
+        self.assertEqual(len(b), mf.cycles)
+        self.assertGreater(mf.cycles, 2)
+        self.assertAlmostEqual(mf.e_tot, e_ref, 9)
+        # a fitted model with the prediction never trusted: as the exact one
+        mf = fitted()
+        b = run(mf, conv_tol=1e-11, MICRO_PRED_REL=numpy.inf, **loose)
+        self.assertEqual(mf.cycles, 2)
+        self.assertGreater(len(b), 3)
+        self.assertLess(b[-2], two_level.MICRO_E2TOL * mf.conv_tol)
+        self.assertAlmostEqual(mf.e_tot, e_rij, 9)
+        # ... always trusted: its first micro cycles stop at once (the bound seen
+        # once, above conv_tol), the second reference misses, and the micro cycles
+        # of that one run to the bound
+        mf = fitted()
+        b = run(mf, conv_tol=1e-11, MICRO_PRED_REL=0, **loose)
+        self.assertGreater(mf.cycles, 2)
+        self.assertGreater(b[1], mf.conv_tol)
+        self.assertGreater(b[2], mf.conv_tol)
+        self.assertGreater(len(b), mf.cycles + 1)
+        self.assertLess(b[-2], two_level.MICRO_E2TOL * mf.conv_tol)
+        self.assertLess(b[-1], mf.conv_tol)
+        self.assertAlmostEqual(mf.e_tot, e_rij, 9)
+        # ... and trusted by the energy the micro cycles gained, 6e-10 Eh here: a
+        # prediction taken as good to 5e-4 of it is within a conv_tol of 1e-10 (the
+        # first micro cycle stops above the bound, the reference passes by the
+        # predicted energy), one taken as off by all of it is not
+        mf = fitted()
+        b = run(mf, conv_tol=1e-10, MICRO_PRED_REL=5e-4, **loose)
+        self.assertEqual(mf.cycles, 2)
+        self.assertEqual(len(b), 3)
+        self.assertGreater(b[1], two_level.MICRO_E2TOL * mf.conv_tol)
+        self.assertGreater(b[2], mf.conv_tol)
+        mf = fitted()
+        b = run(mf, conv_tol=1e-10, MICRO_PRED_REL=1., **loose)
+        self.assertEqual(mf.cycles, 2)
+        self.assertGreater(len(b), 3)
+        self.assertLess(b[-2], two_level.MICRO_E2TOL * mf.conv_tol)
+        # the module's own settings: two builds of either model
+        for mf, e in ((exact(), e_ref), (fitted(), e_rij)):
+            run(mf)
+            self.assertEqual(mf.cycles, 2)
+            self.assertAlmostEqual(mf.e_tot, e, 8)
 
     def test_two_level_cheap_builds(self):
         # The potentials the cheap model has built are not built again (REUSE_BUILDS), and the

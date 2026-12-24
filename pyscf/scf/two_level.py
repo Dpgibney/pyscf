@@ -51,9 +51,37 @@ from pyscf.scf import diis as scf_diis
 
 # The micro cycles stop when the predicted energy changes by less than this
 # fraction of conv_tol and the orbital gradient is below this fraction of
-# conv_tol_grad
-MICRO_ETOL = .1
-MICRO_GTOL = .3
+# conv_tol_grad. The reference build that follows tests conv_tol and
+# conv_tol_grad themselves on the energy and the gradient of the model, and it
+# finds the gradient the micro cycles predicted to a few percent: the margin
+# here is for that, not for a tighter solution (.1 and .3 before: one to three
+# more cheap builds per SCF for a gradient three times below the threshold).
+MICRO_ETOL = 1.
+MICRO_GTOL = .6
+# The reference build passes on the energy by one of two tests: the energy of
+# the model within conv_tol of the predicted one, which the micro cycles do
+# not control (it depends on how far the cheap SCF ended from the model's
+# solution: 1e-13 to 9e-10 Eh off at conv_tol 1e-9, a hundred times more in
+# one SCF of a search than in the one before), or the second-order bound
+# 2 |g|^2 / gap below conv_tol (SECOND_ORDER_TEST), which they do. Where a
+# miss costs a J and K build of the model's own (a model with exact J and K:
+# four to nine cheap builds at 16 to 57 atoms), and after any reference that
+# missed, the micro cycles go on until that bound of their gradient is below
+# this fraction of conv_tol, so that the reference passes by it. None: never
+# asked for.
+MICRO_E2TOL = .8
+# A model that takes J and K from the cheap build of the density (_shares_jk)
+# pays its XC and solvent terms for a miss (one and a half to two cheap
+# builds at 16 to 57 atoms), where the bound cost one more cheap build in
+# the SCFs that had not met it: its first micro cycles stop by the two
+# thresholds alone where the prediction can be trusted with the energy test,
+# its error taken as this fraction of what the micro cycles lowered the
+# energy by being below conv_tol (the error was 2e-6 to 4e-4 of it in the
+# SCFs of search steps of 16 to 57 atoms; 4e-3 in SCFs of a radical from
+# scratch, whose micro cycles met the bound by the thresholds). 0: always
+# trusted; numpy.inf: never, those micro cycles are asked for the bound like
+# the others.
+MICRO_PRED_REL = 5e-4
 # The cheap model's potential of a reference density is the last one it built
 # where that is known: the last micro build, and at the first reference the
 # last build of the cheap SCF if that was a full one (an SGX model on its final
@@ -66,6 +94,11 @@ REUSE_BUILDS = True
 # alone, at the second micro cycle.
 SEED_DIIS = 8
 SEED_MEMORY = .05
+# A cheap model whose J is fitted takes the solvent's two terms (the potential
+# of the density at the surface, the Fock term of the surface charges) from
+# that fit as well, within the J build (solvent.pcm.fitted_surface_terms), in
+# place of two passes over the surface integrals per build. The model's own
+# term is exact; mf.two_level_solvent_fit = False keeps it for the cheap model.
 # The model is also converged at a reference density where 2 |g|^2 / gap, a
 # bound of the energy left in its orbital gradient g at second order (twice
 # that of orbital-energy denominators no smaller than the gap), is below
@@ -141,6 +174,22 @@ def cheap_scf(mf):
     return cheap
 
 
+def _fit_solvent(cheap, mf):
+    '''Gives the cheap model made for mf the solvent's surface terms through
+    its Coulomb fit (solvent.pcm.fitted_surface_terms), where it has such a
+    fit and a solvent model with these terms; otherwise it keeps the solvent
+    object of mf'''
+    with_solvent = getattr(mf, 'with_solvent', None)
+    if (with_solvent is None or getattr(cheap, 'with_solvent', None) is not with_solvent
+            or getattr(cheap, 'with_df', None) is None):
+        return cheap
+    from pyscf.solvent import pcm
+    fitted = pcm.fitted_surface_terms(with_solvent, cheap)
+    if fitted is not None:
+        cheap.with_solvent = fitted
+    return cheap
+
+
 def _veff(mf, mol, dm):
     '''The potential of dm from a full build of mf'''
     if hasattr(mf, '_nsteps_direct'):
@@ -166,11 +215,47 @@ def _veff_at_reference(cheap, mf, mol, dm, vref):
     return _veff(cheap, mol, dm)
 
 
-def _tagged(v, like):
+def _shares_jk(mf, cheap):
+    '''Whether mf takes J and K from the cheap model's build of a density
+    (_veff_at_cheap_build): it is fitted already, with the fitting or SGX
+    object and the functional of the cheap model, which differs in its grids'''
+    with_df = getattr(mf, 'with_df', None)
+    return bool(REUSE_BUILDS and with_df is not None
+                and getattr(cheap, 'with_df', None) is with_df
+                and getattr(cheap, 'xc', None) == getattr(mf, 'xc', None)
+                and mf._eri is None and mf.direct_scf)
+
+
+def _veff_at_cheap_build(mf, cheap, mol, dm, vx):
+    '''The potential of mf at the density dm, of which vx is the cheap model's
+    potential from a full build (None: no such build is at hand). A model
+    that shares its density fitting or SGX object with the cheap one (it is
+    fitted already: only the grids differ) has the J and K of vx: get_veff
+    with no change of the density takes them from there and evaluates the XC
+    terms only; the solvent term as well where the two share the solvent
+    object. Otherwise a full build.'''
+    if not (vx is not None and getattr(vx, 'vj', None) is not None
+            and _shares_jk(mf, cheap)):
+        return _veff(mf, mol, dm)
+    if hasattr(mf, '_nsteps_direct'):
+        mf._nsteps_direct = 0
+    with_solvent = getattr(mf, 'with_solvent', None)
+    if (with_solvent is not None and getattr(cheap, 'with_solvent', None) is with_solvent
+            and not with_solvent.frozen and getattr(vx, 'v_solvent', None) is not None):
+        with lib.temporary_env(with_solvent, frozen=True, e=vx.e_solvent, v=vx.v_solvent):
+            return mf.get_veff(mol, dm, dm_last=dm, vhf_last=vx)
+    return mf.get_veff(mol, dm, dm_last=dm, vhf_last=vx)
+
+
+def _tagged(v, like, vs_shift=None):
     '''The array v with the solvent terms of the potential like, which
-    get_fock and energy_elec of a solvated model read from the potential'''
+    get_fock and energy_elec of a solvated model read from the potential;
+    vs_shift is added to its solvent potential (the difference of the two
+    models' solvent terms at the reference, where they differ)'''
     tags = {key: getattr(like, key) for key in ('e_solvent', 'v_solvent')
             if getattr(like, key, None) is not None}
+    if vs_shift is not None and 'v_solvent' in tags:
+        tags['v_solvent'] = tags['v_solvent'] + vs_shift
     if tags:
         return lib.tag_array(v, **tags)
     return v
@@ -253,6 +338,8 @@ def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
     cheap = mf.two_level_scf
     if cheap is None:
         cheap = cheap_scf(mf)
+        if cheap is not None and mf.two_level_solvent_fit:
+            _fit_solvent(cheap, mf)
     if cheap is None:
         logger.info(mf, 'two-level SCF: no cheaper model of this one, the plain SCF instead')
         return hf.kernel(mf, conv_tol, conv_tol_grad, dump_chk, dm0, callback,
@@ -331,7 +418,9 @@ def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
     mf.cycles = 0
     for cycle in range(mf.max_cycle):
         # a reference: the potential, energy and orbital gradient of mf itself
-        vref = _veff(mf, mol, dm)
+        # (vx_next: the cheap model's build of this density, whose J and K a model
+        # that is fitted already shares)
+        vref = _veff_at_cheap_build(mf, cheap, mol, dm, vx_next)
         last_hf_e = e_tot
         e_tot = mf.energy_tot(dm, h1e, vref)
         fock = mf.get_fock(h1e, s1e, vref, dm)  # = h1e + vref, no DIIS
@@ -367,6 +456,17 @@ def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
         vref_a = numpy.asarray(vref)
         vx_ref = numpy.asarray(vx)
         dv = vref_a - vx_ref
+        # The solvent terms, which get_fock adds to the potential: the cheap model's
+        # of the current density where the two models have the same (the solvent
+        # object of mf), otherwise shifted like the rest of the potential, to that
+        # of mf at the reference
+        vs_shift = None
+        if getattr(cheap, 'with_solvent', None) is not getattr(mf, 'with_solvent', None):
+            vs_ref = getattr(vref, 'v_solvent', None)
+            vsx_ref = getattr(vx, 'v_solvent', None)
+            if vs_ref is not None and vsx_ref is not None:
+                vs_shift = numpy.asarray(vs_ref) - numpy.asarray(vsx_ref)
+                dv = dv + vs_shift
         mf_diis = scf_diis.SCF_DIIS(mf, None)
         mf_diis.space = mf.diis_space
         mf_diis.rollback = mf.diis_space_rollback
@@ -377,14 +477,18 @@ def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
             # the cheap SCF's last cycles as the history of this DIIS, which then acts from
             # the first micro cycle, the reference, on
             for dm_k, vx_k in seeds:
-                v = _tagged(vref_a + (numpy.asarray(vx_k) - vx_ref), vx_k)
+                v = _tagged(vref_a + (numpy.asarray(vx_k) - vx_ref), vx_k, vs_shift)
                 mf.get_fock(h1e, s1e, v, dm_k, 0, mf_diis, diis_start_cycle=0)
             log.debug('  DIIS of the micro cycles from the last %d cycles of the cheap SCF',
                       len(seeds))
             diis_start = 0
             seeds = v = None
         e_micro = e_tot
-        vhf = _tagged(vref_a, vx)
+        vhf = _tagged(vref_a, vx, vs_shift)
+        # whether these micro cycles go on to the second-order bound (MICRO_E2TOL),
+        # and whether they may stop short of it on the prediction (MICRO_PRED_REL)
+        ask_e2 = SECOND_ORDER_TEST and MICRO_E2TOL is not None
+        on_prediction = cycle == 0 and _shares_jk(mf, cheap)
         for micro in range(mf.two_level_micro_cycles):
             f = mf.get_fock(h1e, s1e, vhf, dm, micro, mf_diis, diis_start_cycle=diis_start)
             mo_energy, mo_coeff = mf.eig(f, s1e, x=x_orth)
@@ -392,7 +496,7 @@ def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
             dm = mf.make_rdm1(mo_coeff, mo_occ)
             vx = _veff(cheap, mol, dm)
             ncheap += 1
-            vhf = _tagged(vref_a + (numpy.asarray(vx) - vx_ref), vx)
+            vhf = _tagged(vref_a + (numpy.asarray(vx) - vx_ref), vx, vs_shift)
             # the energy of mf predicted for dm: that of the reference, the change of the cheap
             # model's, and the first order of the difference of the two models
             e_last = e_micro
@@ -402,7 +506,14 @@ def kernel(mf, conv_tol=1e-10, conv_tol_grad=None, dump_chk=True, dm0=None,
             log.debug('  micro %d  E(predicted)= %.15g  delta_E= %4.3g  |g|= %4.3g',
                       micro+1, e_micro, e_micro-e_last, g)
             if abs(e_micro-e_last) < conv_tol * MICRO_ETOL and g < conv_tol_grad * MICRO_GTOL:
-                break
+                if not ask_e2:
+                    break
+                e2 = _energy_left(g, mo_energy, mo_occ)
+                # (no gap: the reference cannot pass by this bound either)
+                if e2 < conv_tol * MICRO_E2TOL or e2 == numpy.inf:
+                    break
+                if on_prediction and MICRO_PRED_REL * abs(e_micro - e_tot) < conv_tol:
+                    break
         e_pred = e_micro
         # the last micro build is the cheap model's potential of the next reference
         vx_next = vx if REUSE_BUILDS else None
