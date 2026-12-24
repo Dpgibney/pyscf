@@ -494,8 +494,13 @@ class SGXData:
         max_memory = self.max_memory - lib.current_memory()[0]
         if grad:
             # We need ~4 ao copes (ao, dx, dy, dz), plus 2 temporary arrays
-            # along with gv, dgv, and fg
-            data_dim = 6 + 5 * nset
+            # along with gv, dgv, and fg: the arrays a block ends with, 6 + 5 nset
+            # of them. Three more for the copies made while they are filled (the
+            # masked products and scalings return new arrays beside their
+            # arguments) and the AO matrices of the caller: with the count of the
+            # arrays alone, the step of a 57-atom unrestricted gradient ran 0.7 to
+            # 1.1 GB over max_memory.
+            data_dim = 9 + 5 * nset
         else:
             # We need to store ao, wao, fg, and gv -> 2 + nset sets of size nao
             data_dim = 2 + 2 * nset

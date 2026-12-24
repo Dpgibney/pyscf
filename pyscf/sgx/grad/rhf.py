@@ -408,6 +408,12 @@ def get_k_grad_only(sgx, dm, hermi=1, direct_scf_tol=1e-13):
                         dvk1[x] -= lib.einsum('ug,ug->u', dgv[i, x], wfg.T)
                         all_dxed[x, i0:i1] -= ni._contract_rho_sparse(wfg, dgv[i, x].T, mask3, ao_loc)
                         all_dxed[x, i0:i1] -= ni._contract_rho_sparse(tmp.T, dao[x], mask3, ao_loc)
+        # The arrays of a block go before those of the next block are made: the
+        # block size counts them once (get_loop_data). Kept to the next
+        # assignment of their names, a second block ran beside the first one's.
+        _ao = ao = dao = gv = dgv = tmp = wfg = mask2 = None
+    # nor do they stay for the passes below
+    fg = None
     if not include_grid_response:
         dvk1[:] *= 2
 
@@ -464,6 +470,7 @@ def get_k_grad_only(sgx, dm, hermi=1, direct_scf_tol=1e-13):
             for ia in range(mol.natm):
                 cond = (atm_idx == ia)
                 dek[ia] -= numpy.sum(dxed[:, cond], axis=1)  # GRID RESPONSE PART 2
+            _ao = ao = dao = ca = items = weights1 = None
         for x in range(3):
             for ia in range(mol.natm):
                 p0, p1 = aoslices[ia, 2:]

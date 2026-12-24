@@ -350,6 +350,48 @@ class KnownValues(unittest.TestCase):
             de2 = mf.Gradients().set(verbose=0).kernel()
         self.assertAlmostEqual(abs(de - de2).max(), 0, 9)
 
+    def test_grad_k_blocks(self):
+        # the K gradient in several blocks of the grid, the last one smaller, as in one:
+        # the arrays of a block are released at its end
+        from pyscf.sgx import sgx_jk
+        mol = gto.M(atom='O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587', basis='def2-svp', verbose=0)
+        molu = gto.M(atom='N 0 0 0.1420; H 0 0.8010 -0.4970; H 0 -0.8010 -0.4970',
+                     basis='def2-svp', spin=1, verbose=0)
+        get_loop_data = sgx_jk.SGXData.get_loop_data
+        seen = []
+        def small_blocks(self, *args, **kwargs):
+            out = list(get_loop_data(self, *args, **kwargs))
+            if kwargs.get('grad'):
+                ngrids = self.grids.weights.size
+                out[4] = sgx_jk.SGX_BLKSIZE * max(1, int(ngrids / 2.6) // sgx_jk.SGX_BLKSIZE)
+                seen.append((ngrids, out[4]))
+            return tuple(out)
+        models = (dft.RKS(mol, xc='b3lyp').RIJCOSX(), dft.UKS(molu, xc='wb97x').RIJCOSX())
+        for mf in models:
+            mf.with_df.grids_level_energy = None
+            mf.conv_tol = 1e-10
+            mf.kernel()
+            de0 = mf.Gradients().set(verbose=0).kernel()
+            del seen[:]
+            with lib.temporary_env(sgx_jk.SGXData, get_loop_data=small_blocks):
+                de1 = mf.Gradients().set(verbose=0).kernel()
+            self.assertTrue(len(seen) > 0 and all(n > 2 * blk for n, blk in seen))
+            self.assertAlmostEqual(abs(de1 - de0).max(), 0, 9)
+        # the block size counts the arrays of a block and the copies made beside them
+        sgxdat = models[0].with_df._pjs_data
+        nao = mol.nao
+        ngrids = sgxdat.grids.weights.size
+        budget = 2.  # MB
+        with lib.temporary_env(lib, current_memory=lambda: (1000., 1000.)):
+            with lib.temporary_env(sgxdat, max_memory=1000 + budget):
+                for nset in (1, 2):
+                    blk = get_loop_data(sgxdat, nset=nset, grad=True)[4]
+                    self.assertLess(blk, ngrids)
+                    self.assertEqual(blk % sgx_jk.SGX_BLKSIZE, 0)
+                    arrays = (9 + 5 * nset) * nao * 8e-6
+                    self.assertLessEqual(blk * arrays, budget)
+                    self.assertGreater((blk + sgx_jk.SGX_BLKSIZE) * arrays, budget)
+
     def test_sgx_jk_blocks(self):
         # SGX J and K in several blocks of the grid (a small max_memory) as in one
         mol = gto.M(atom='O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587', basis='ccpvdz', verbose=0)
