@@ -25,7 +25,7 @@ from scipy.special import erf
 from pyscf import lib
 from pyscf.lib import logger
 from pyscf import gto, df
-from pyscf.solvent.pcm import PI, switch_h, PCM, _K_solve
+from pyscf.solvent.pcm import PI, switch_h, PCM, _K_solve, _S_dot
 from pyscf.grad import rhf as rhf_grad
 
 def grad_switch_h(x):
@@ -216,17 +216,39 @@ def _d1_antisym(surface, kind, v, q):
     out -= _sum_row_blocks(n, _d1_block_rows(n), block) * q[:, None]
     return out
 
-def grad_nuc(pcmobj, dm, q_sym = None):
-    mol = pcmobj.mol
-    log = logger.new_logger(mol, mol.verbose)
-    t1 = (logger.process_clock(), logger.perf_counter())
+def _d1_antisym_pair(surface, v_d, q_d, v_s, q_s):
+    '''_d1_antisym(surface, 'D', v_d, q_d) + _d1_antisym(surface, 'S', v_s, q_s)
+    in one pass over the pairs of surface points: get_dD_dS makes dS on the way
+    to dD, and the terms of a gradient that are bilinear in the same derivative
+    are one term of the sum of their vectors'''
+    n = v_d.shape[0]
+    out = numpy.zeros([n, 3])
+    def block(i0, i1):
+        dD, dS, _ = get_dD_dS(surface, None, with_D=True, rows=(i0, i1))
+        out[i0:i1] = (v_d[i0:i1, None] * numpy.einsum('ijx,j->ix', dD, q_d)
+                      + v_s[i0:i1, None] * numpy.einsum('ijx,j->ix', dS, q_s))
+        return numpy.array([numpy.einsum('i,ijx->jx', v_d[i0:i1], dD),
+                            numpy.einsum('i,ijx->jx', v_s[i0:i1], dS)])
+    back = _sum_row_blocks(n, _d1_block_rows(n), block)
+    out -= back[0] * q_d[:, None] + back[1] * q_s[:, None]
+    return out
+
+def _charges_of(pcmobj, dm):
+    '''The charges and the surface potential of dm in pcmobj._intermediates:
+    those it keeps, if they are of dm, or made here without the Fock term of
+    the charges, which the derivatives do not take'''
     if not pcmobj._intermediates:
         pcmobj.build()
     dm_cache = pcmobj._intermediates.get('dm', None)
     if dm_cache is not None and numpy.linalg.norm(dm_cache - dm) < 1e-10:
-        pass
-    else:
-        pcmobj._get_vind(dm)
+        return
+    pcmobj._get_vind(dm, with_vmat=False)
+
+def grad_nuc(pcmobj, dm, q_sym = None):
+    mol = pcmobj.mol
+    log = logger.new_logger(mol, mol.verbose)
+    t1 = (logger.process_clock(), logger.perf_counter())
+    _charges_of(pcmobj, dm)
 
     mol = pcmobj.mol
     if q_sym is None:
@@ -260,13 +282,7 @@ def grad_qv(pcmobj, dm, q_sym = None):
     '''
     contributions due to integrals
     '''
-    if not pcmobj._intermediates:
-        pcmobj.build()
-    dm_cache = pcmobj._intermediates.get('dm', None)
-    if dm_cache is not None and numpy.linalg.norm(dm_cache - dm) < 1e-10:
-        pass
-    else:
-        pcmobj._get_vind(dm)
+    _charges_of(pcmobj, dm)
     mol = pcmobj.mol
     nao = mol.nao
     log = logger.new_logger(mol, mol.verbose)
@@ -294,6 +310,31 @@ def grad_qv(pcmobj, dm, q_sym = None):
     return de
 
 
+def _grad_solver_ief(surface, fac, v_grids, q, A, D, vK_1, dA, dSii):
+    '''v^T K^-1 (dR - dK q) / 2 for dR = fac (dD A + D dA) and
+    dK = dS - fac (dD A S + D dA S + D A dS), IEF-PCM and SMD, by atom:
+
+      de = fac/2 d1(D; vK_1, A v) + fac/2 d1(D; vK_1, A S q)
+           - 1/2 d1(S; vK_1, q) + fac/2 d1(S; vK_1 D A, q) + the terms of dA and
+           of the diagonal of dS,
+
+    d1 of _d1_antisym. The two terms with dD are one of the sum of their second
+    vectors and the two with dS one of the sum of their first, and dS is made on
+    the way to dD: one pass over the pairs of surface points (_d1_antisym_pair)
+    in place of four; S q by blocks of rows (_S_dot), without the matrix S.
+    dA and dSii are [3,n,natm].'''
+    gridslice = surface['gslice_by_atom']
+    vK_1_D = vK_1.dot(D)
+    # v K^-1 (D*A): the columns of D scaled by the areas, without the [n,n] product
+    vK_1_DA = vK_1_D * A
+    Sq = _S_dot(surface, q)
+    d1 = _d1_antisym_pair(surface, 0.5*fac * vK_1, A * (v_grids + Sq),
+                          -0.5 * (vK_1 - fac * vK_1_DA), q)
+    de = numpy.asarray([numpy.sum(d1[p0:p1], axis=0) for p0,p1 in gridslice])
+    de += 0.5*fac * numpy.einsum('j,xjn->nx', vK_1_D * (v_grids + Sq), dA)
+    de -= 0.5 * numpy.einsum('i,xin->nx', (vK_1 - fac * vK_1_DA) * q, dSii)
+    return de
+
 def grad_solver(pcmobj, dm):
     '''
     dE = 0.5*v* d(K^-1 R) *v + q*dv
@@ -302,13 +343,7 @@ def grad_solver(pcmobj, dm):
     mol = pcmobj.mol
     log = logger.new_logger(mol, mol.verbose)
     t1 = (logger.process_clock(), logger.perf_counter())
-    if not pcmobj._intermediates:
-        pcmobj.build()
-    dm_cache = pcmobj._intermediates.get('dm', None)
-    if dm_cache is not None and numpy.linalg.norm(dm_cache - dm) < 1e-10:
-        pass
-    else:
-        pcmobj._get_vind(dm)
+    _charges_of(pcmobj, dm)
 
     gridslice    = pcmobj.surface['gslice_by_atom']
     v_grids      = pcmobj._intermediates['v_grids']
@@ -348,38 +383,7 @@ def grad_solver(pcmobj, dm):
         # dK = dS - f_eps/(2*pi) * (dD*A*S + D*dA*S + D*A*dS)
         f_epsilon = (epsilon - 1.0)/(epsilon + 1.0)
         fac = f_epsilon/(2.0*PI)
-
-        Av = A*v_grids
-        de_dR = 0.5*fac * _d1_antisym(surface, 'D', vK_1, Av)
-        de_dR  = numpy.asarray([numpy.sum(de_dR[p0:p1], axis=0) for p0,p1 in gridslice])
-
-        vK_1_D = vK_1.dot(D)
-        vK_1_Dv = vK_1_D * v_grids
-        de_dR += 0.5*fac * numpy.einsum('j,xjn->nx', vK_1_Dv, dA)
-
-        de_dS0 = 0.5*_d1_antisym(surface, 'S', vK_1, q)
-        de_dS0  = numpy.asarray([numpy.sum(de_dS0[p0:p1], axis=0) for p0,p1 in gridslice])
-
-        vK_1_q = vK_1 * q
-        de_dS0 += 0.5*numpy.einsum('i,xin->nx', vK_1_q, dSii)
-
-        # v K^-1 (D*A): the columns of D scaled by the areas, without the [n,n] product
-        vK_1_DA = vK_1_D * A
-        de_dS1 = 0.5*_d1_antisym(surface, 'S', vK_1_DA, q)
-        de_dS1  = numpy.asarray([numpy.sum(de_dS1[p0:p1], axis=0) for p0,p1 in gridslice])
-
-        vK_1_DAq = vK_1_DA*q
-        de_dS1 += 0.5*numpy.einsum('j,xjn->nx', vK_1_DAq, dSii)
-
-        Sq = numpy.dot(pcmobj._intermediates['S'], q)
-        ASq = A*Sq
-        de_dD = 0.5*_d1_antisym(surface, 'D', vK_1, ASq)
-        de_dD  = numpy.asarray([numpy.sum(de_dD[p0:p1], axis=0) for p0,p1 in gridslice])
-
-        de_dA = 0.5*numpy.einsum('j,xjn->nx', vK_1_D*Sq, dA)
-
-        de_dK = de_dS0 - fac * (de_dD + de_dA + de_dS1)
-        de += de_dR - de_dK
+        de += _grad_solver_ief(surface, fac, v_grids, q, A, D, vK_1, dA, dSii)
 
     elif pcmobj.method.upper() in ['SS(V)PE']:
         dSii = dSii.transpose([2,0,1])

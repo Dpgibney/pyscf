@@ -242,14 +242,39 @@ def get_F_A(surface):
     return switch_fun, A
 
 
+# The rows of a task of _row_blocks_over_threads: this part of a thread's share
+# of a block of the serial loop. What a thread frees goes to the heap that the
+# C library keeps for it, which stays in the resident memory and which only
+# the threads of a later pool take up again: 161 MB after get_D_S for 12810
+# surface points on 8 threads with tasks of a whole share (arrays of 16 MB),
+# 18 MB with a 16th of it, for 0.6 s (3.0 s for 2.4 s).
+ROW_TASK_FRACTION = 16
+
+def _row_blocks_over_threads(n, rows, fn):
+    '''fn(i0, i1) for the blocks of the n rows, over the threads: the kernels
+    of the surface matrices are numpy functions of large arrays, which release
+    the interpreter lock. rows is the block of a serial loop; the tasks that
+    run at one time are 1/ROW_TASK_FRACTION of it together.'''
+    nthreads = max(1, min(lib.num_threads(), n // max(1, rows) + 1))
+    if nthreads == 1:
+        for i0, i1 in lib.prange(0, n, rows):
+            fn(i0, i1)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    tasks = list(lib.prange(0, n, max(1, rows // (nthreads * ROW_TASK_FRACTION))))
+    with lib.with_omp_threads(1):
+        with ThreadPoolExecutor(nthreads) as pool:
+            # list(): the exception of a block is raised here
+            list(pool.map(lambda t: fn(*t), tasks))
+
 def get_D_S(surface, with_S=True, with_D=False):
     '''
     generate D and S matrix in  J. Chem. Phys. 133, 244111 (2010)
     The diagonal entries of S is not filled
 
     The matrices are made a block of rows at a time, so that the temporaries are
-    a few (rows, ngrids) arrays rather than a dozen (ngrids, ngrids) ones; every
-    element is computed as before.
+    a few (rows, ngrids) arrays rather than a dozen (ngrids, ngrids) ones, the
+    blocks over the threads; every element is computed as before.
     '''
     charge_exp  = surface['charge_exp']
     grid_coords = surface['grid_coords']
@@ -263,7 +288,7 @@ def get_D_S(surface, with_S=True, with_D=False):
     # about 128 MB for each of the (rows, ngrids, 3) temporaries
     rows = max(1, int(128e6 / 8 / (ngrids * 3)))
     xi_j = charge_exp[None,:]
-    for i0, i1 in lib.prange(0, ngrids, rows):
+    def block(i0, i1):
         xi_i = charge_exp[i0:i1,None]
         xi_ij = xi_i * xi_j / (xi_i**2 + xi_j**2)**0.5
         rij = scipy.spatial.distance.cdist(grid_coords[i0:i1], grid_coords)
@@ -277,12 +302,35 @@ def get_D_S(surface, with_S=True, with_D=False):
             drij = numpy.expand_dims(grid_coords[i0:i1], axis=1) - grid_coords
             nrij = numpy.sum(drij * norm_vec, axis=-1)
             D[i0:i1] = s_rows*nrij/rij**2 -2.0*xi_r_ij/PI**0.5*numpy.exp(-xi_r_ij**2)*nrij/rij**3
+    _row_blocks_over_threads(ngrids, rows, block)
     if with_S:
         numpy.fill_diagonal(S, charge_exp * (2.0 / PI)**0.5 / switch_fun)
     if with_D:
         numpy.fill_diagonal(D, -charge_exp * (2.0 / PI)**0.5 / (2.0 * R_vdw))
 
     return D, S
+
+def _S_dot(surface, q):
+    '''S q for the charges q[ngrids], with the diagonal of S, by blocks of rows
+    over the threads: without the [ngrids,ngrids] array'''
+    charge_exp  = surface['charge_exp']
+    grid_coords = surface['grid_coords']
+    ngrids = grid_coords.shape[0]
+    out = numpy.empty(ngrids)
+    xi_j = charge_exp[None,:]
+    diag = charge_exp * (2.0 / PI)**0.5 / surface['switch_fun']
+    def block(i0, i1):
+        xi_i = charge_exp[i0:i1,None]
+        xi_ij = xi_i * xi_j / (xi_i**2 + xi_j**2)**0.5
+        rij = scipy.spatial.distance.cdist(grid_coords[i0:i1], grid_coords)
+        xi_ij *= rij
+        on_diag = (numpy.arange(i1-i0), numpy.arange(i0,i1))
+        rij[on_diag] = 1
+        s_rows = erf(xi_ij) / rij
+        s_rows[on_diag] = diag[i0:i1]
+        out[i0:i1] = numpy.dot(s_rows, q)
+    _row_blocks_over_threads(ngrids, max(1, int(128e6 / 8 / ngrids)), block)
+    return out
 
 # Shell pairs whose overlap (the largest |S_ij| of the pair) is below this are
 # left out of the surface integrals; that changes no result beyond rounding.
@@ -775,7 +823,12 @@ class PCM(lib.StreamObject):
         v_ng = gto.mole.intor_cross(int2c2e, fakemol_nuc, fakemol)
         self.v_grids_n = numpy.dot(atom_charges, v_ng)
 
-    def _get_vind(self, dms):
+    def _get_vind(self, dms, with_vmat=True):
+        '''The energy of the surface charges of the density and their Fock
+        term; the charges and the potential at the surface are kept in
+        _intermediates. Without with_vmat the Fock term, a pass over the
+        surface integrals, is not made (None): for the derivatives, which
+        take the charges.'''
         if not self._intermediates:
             self.build()
 
@@ -789,14 +842,14 @@ class PCM(lib.StreamObject):
 
         q, q_sym = self._get_q(v_grids)
 
-        vmat = self._get_vmat(q_sym)
+        vmat = self._get_vmat(q_sym)[0] if with_vmat else None
         epcm = 0.5 * numpy.dot(q_sym[0], v_grids[0])
 
         self._intermediates['q'] = q[0]
         self._intermediates['q_sym'] = q_sym[0]
         self._intermediates['v_grids'] = v_grids[0]
         self._intermediates['dm'] = dms
-        return epcm, vmat[0]
+        return epcm, vmat
 
     def _get_q(self, v_grids):
         '''The surface charges q = K^-1 R v of the potentials v_grids (one set

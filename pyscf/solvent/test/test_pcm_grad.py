@@ -125,6 +125,103 @@ class KnownValues(unittest.TestCase):
                 dD_ia[:,p0:p1] -= dD[:,p0:p1,j]
                 assert numpy.linalg.norm(dD0 - dD_ia) < 1e-8
 
+    def test_solver_passes(self):
+        # the solver term's passes over the pairs of surface points in one
+        # (_d1_antisym_pair), S q without the matrix S (_S_dot), the surface matrices
+        # by blocks over the threads, and the charges of a density without their Fock
+        # term (_charges_of)
+        cm = pcm.PCM(mol)
+        cm.lebedev_order = 7
+        cm.method = 'IEF-PCM'
+        cm.build()
+        surface = cm.surface
+        n = surface['grid_coords'].shape[0]
+        numpy.random.seed(5)
+        v_d, q_d, v_s, q_s = numpy.random.random((4, n)) - .5
+        ref = (pcm_grad._d1_antisym(surface, 'D', v_d, q_d)
+               + pcm_grad._d1_antisym(surface, 'S', v_s, q_s))
+        d1 = pcm_grad._d1_antisym_pair(surface, v_d, q_d, v_s, q_s)
+        self.assertAlmostEqual(abs(d1 - ref).max() / abs(ref).max(), 0, 12)
+        D, S = pcm.get_D_S(surface, with_S=True, with_D=True)
+        Sq = S.dot(q_d)
+        self.assertAlmostEqual(abs(pcm._S_dot(surface, q_d) - Sq).max() / abs(Sq).max(), 0, 12)
+        for nthreads in (1, 3):
+            with lib.with_omp_threads(nthreads):
+                D1, S1 = pcm.get_D_S(surface, with_S=True, with_D=True)
+                Sq1 = pcm._S_dot(surface, q_d)
+                d11 = pcm_grad._d1_antisym_pair(surface, v_d, q_d, v_s, q_s)
+            self.assertTrue(numpy.array_equal(D1, D) and numpy.array_equal(S1, S))
+            self.assertAlmostEqual(abs(Sq1 - Sq).max() / abs(Sq).max(), 0, 12)
+            self.assertAlmostEqual(abs(d11 - ref).max() / abs(ref).max(), 0, 12)
+        # the same through the pool of threads (a surface of this size fits in one
+        # block of the serial loop): blocks of a quarter of the rows
+        split = pcm._row_blocks_over_threads
+        tasks = []
+        def counted(i0, i1, fn):
+            tasks.append((i0, i1))
+            fn(i0, i1)
+        try:
+            pcm._row_blocks_over_threads = lambda n, rows, fn: split(
+                n, n // 4, lambda i0, i1: counted(i0, i1, fn))
+            with lib.with_omp_threads(3):
+                D1, S1 = pcm.get_D_S(surface, with_S=True, with_D=True)
+                Sq1 = pcm._S_dot(surface, q_d)
+        finally:
+            pcm._row_blocks_over_threads = split
+        # more tasks than the serial loop of such blocks would make
+        self.assertTrue(len(tasks) > 2 * 5)
+        self.assertTrue(numpy.array_equal(D1, D) and numpy.array_equal(S1, S))
+        self.assertAlmostEqual(abs(Sq1 - Sq).max() / abs(Sq).max(), 0, 12)
+        # the tasks of the pool: a part of each thread's share of a block, and an
+        # exception of a task is raised
+        rows = []
+        def block(i0, i1):
+            rows.append((i0, i1))
+        part = pcm.ROW_TASK_FRACTION
+        with lib.with_omp_threads(3):
+            # 3 blocks: 3 threads, tasks of 2 rows
+            pcm._row_blocks_over_threads(13*part, 6*part, block)
+            self.assertEqual(sorted(rows), [(i, min(i+2, 13*part)) for i in range(0, 13*part, 2)])
+            del rows[:]
+            # 2 blocks: 2 threads, tasks of 3 rows
+            pcm._row_blocks_over_threads(11*part, 6*part, block)
+            self.assertEqual(sorted(rows), [(i, min(i+3, 11*part)) for i in range(0, 11*part, 3)])
+            del rows[:]
+            # tasks of one row at the least
+            pcm._row_blocks_over_threads(12, 6, block)
+            self.assertEqual(sorted(rows), [(i, i+1) for i in range(12)])
+            def bad(i0, i1):
+                raise ValueError
+            self.assertRaises(ValueError, pcm._row_blocks_over_threads, 12, 6, bad)
+            del rows[:]
+            # one block: the serial loop
+            pcm._row_blocks_over_threads(5, 6, block)
+            self.assertEqual(rows, [(0, 5)])
+        del rows[:]
+        with lib.with_omp_threads(1):
+            pcm._row_blocks_over_threads(11, 6, block)
+        self.assertEqual(rows, [(0, 6), (6, 11)])
+
+        nao = mol.nao
+        dm = numpy.random.random((nao, nao)) - .5
+        dm = dm + dm.T
+        e, v = cm._get_vind(dm)
+        q = cm._intermediates['q_sym'].copy()
+        calls = []
+        get_vmat = cm._get_vmat
+        cm._get_vmat = lambda *args: calls.append(1) or get_vmat(*args)
+        # the charges it keeps are of this density: nothing is made
+        pcm_grad._charges_of(cm, dm)
+        self.assertTrue(cm._intermediates['q_sym'] is not None and not calls)
+        pcm_grad._charges_of(cm, dm * 1.1)
+        self.assertFalse(calls)
+        self.assertTrue(abs(cm._intermediates['q_sym'] - q).max() > 1e-6)
+        e1, v1 = cm._get_vind(dm, with_vmat=False)
+        self.assertIsNone(v1)
+        self.assertAlmostEqual(e1, e, 12)
+        self.assertAlmostEqual(abs(cm._intermediates['q_sym'] - q).max(), 0, 12)
+        self.assertFalse(calls)
+
     def test_grad_CPCM(self):
         grad = _grad_with_solvent('C-PCM')
         g0 = numpy.asarray(
