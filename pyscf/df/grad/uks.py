@@ -127,8 +127,9 @@ def get_veff(ks_grad, mol=None, dm=None):
             get_mixed = getattr(ks_grad, 'get_jk_mixed_range', None)
             if get_mixed is not None:
                 # hyb K + (alpha - hyb) K_LR in one pass (seminumerical exchange
-                # with the mixed-range operator)
-                vj, vk = get_mixed(mol, dm, omega, hyb, alpha - hyb)
+                # with the mixed-range operator); a fitted J of the sum of the two
+                # densities, which is all that is used of it (one fit, not two)
+                vj, vk = get_mixed(mol, dm, omega, hyb, alpha - hyb, j_total=True)
             if vk is None:
                 vj, vk = ks_grad.get_jk(mol, dm)
                 vk[:] *= hyb
@@ -140,7 +141,11 @@ def get_veff(ks_grad, mol=None, dm=None):
                     vklr.aux *= (alpha - hyb)
                 vk[:] += vklr
                 vk.aux[:] += vklr.aux[:]
-        vxc += vj[0] + vj[1] - vk
+        if numpy.ndim(vj) == 4:
+            # the J of each density (not that of their sum)
+            vxc += vj[0] + vj[1] - vk
+        else:
+            vxc += vj - vk
         if ks_grad.auxbasis_response:
             e1_aux = vj.aux.sum((0,1))
             e1_aux -= numpy.trace(vk.aux, axis1=0, axis2=1)

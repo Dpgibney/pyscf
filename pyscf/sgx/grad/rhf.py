@@ -590,12 +590,26 @@ class _GradientsMixin:
         return self.get_jk(mol=mol, dm=dm, hermi=hermi, vhfopt=None,
                            with_j=True, with_k=False, omega=omega)[0]
 
-    def get_jk_mixed_range(self, mol=None, dm=None, omega=None, c_full=1, c_lr=0):
+    def get_jk_mixed_range(self, mol=None, dm=None, omega=None, c_full=1, c_lr=0,
+                           j_total=False):
         '''The gradients of J and of c_full K + c_lr K_LR, the exchange of a
         range-separated hybrid, K in one pass over the seminumerical integrals
-        with the mixed-range operator; (None, None) where that is not available.'''
+        with the mixed-range operator; (None, None) where that is not available.
+
+        j_total: for the two spin densities of an unrestricted model, the
+        gradient of the fitted J (dfj) of their sum, [3,nao,nao] with the
+        auxiliary-basis term of that one density, from one fit and one pass per
+        term instead of two; otherwise those of each density as without it.'''
         if not self.base.with_df.mixed_range_ok():
             return None, None
+        if j_total and self.base.with_df.dfj:
+            # the density of the SCF, as get_jk takes it
+            dm = self.base.make_rdm1()
+            if isinstance(dm, numpy.ndarray) and dm.ndim == 3 and len(dm) == 2:
+                vk = self.get_jk(mol=mol, dm=dm, with_j=False, omega=omega, mix=(c_full, c_lr))[1]
+                vj = super().get_jk(
+                    self.mol, dm[0] + dm[1], 1, with_j=True, with_k=False)[0]
+                return vj, vk
         return self.get_jk(mol=mol, dm=dm, omega=omega, mix=(c_full, c_lr))
 
 class Gradients(_GradientsMixin, dfrhf_grad.Gradients):

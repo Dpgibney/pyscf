@@ -203,13 +203,23 @@ class _SGXHF:
             self._in_scf = True
 
     def get_jk_mixed_range(self, mol=None, dm=None, hermi=1, omega=None,
-                           c_full=1, c_lr=0, with_j=True):
+                           c_full=1, c_lr=0, with_j=True, j_total=False):
         '''(J, c_full K + c_lr K_LR) for the long-range K of omega: the J and the
         exchange of a range-separated hybrid, K from one evaluation of the
         seminumerical integrals with the mixed-range operator instead of one
-        for each K. (None, None) where that is not available (SGX.mixed_range_ok).'''
+        for each K. (None, None) where that is not available (SGX.mixed_range_ok).
+
+        j_total: for the two spin densities of an unrestricted model, J is the
+        one matrix of their sum where it is fitted (dfj), from the fit of one
+        density instead of two; otherwise the two matrices as without it.'''
         if not (self.with_df and self.with_df.mixed_range_ok()):
             return None, None
+        if (j_total and with_j and self.with_df.dfj
+                and isinstance(dm, numpy.ndarray) and dm.ndim == 3 and len(dm) == 2):
+            if mol is None: mol = self.mol
+            vk = self.get_jk(mol, dm, hermi, False, True, omega, (c_full, c_lr))[1]
+            vj = df_jk.get_j(self.with_df, dm[0] + dm[1], hermi, self.direct_scf_tol)
+            return vj, vk
         return self.get_jk(mol, dm, hermi, with_j, True, omega, (c_full, c_lr))
 
     def get_jk(self, mol=None, dm=None, hermi=1, with_j=True, with_k=True,

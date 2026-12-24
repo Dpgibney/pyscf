@@ -290,6 +290,66 @@ class KnownValues(unittest.TestCase):
         e1 = mf1.kernel()
         self.assertAlmostEqual(e, e1, 7)
 
+    def test_uks_total_density_j(self):
+        # an unrestricted model fits the J of the sum of its two densities (one fit, not
+        # two), in the Fock build and in the gradient
+        import numpy
+        from pyscf.df import df_jk
+        mol = gto.M(atom='N 0 0 0.1420; H 0 0.8010 -0.4970; H 0 -0.8010 -0.4970',
+                    basis='def2-svp', spin=1, verbose=0)
+        nsets = []
+        get_j = df_jk.get_j
+        def spy(dfobj, dm, *args, **kwargs):
+            nsets.append(numpy.asarray(dm).ndim)
+            return get_j(dfobj, dm, *args, **kwargs)
+        with lib.temporary_env(df_jk, get_j=spy):
+            mf = dft.UKS(mol, xc='wb97x').RIJCOSX().set(conv_tol=1e-10)
+            mf.with_df.grids_level_energy = None
+            e = mf.kernel()
+        self.assertTrue(mf.converged)
+        self.assertTrue(len(nsets) > 0 and all(n == 2 for n in nsets))
+        dm = mf.make_rdm1()
+        nao = mol.nao
+        omega, alpha, hyb = mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mol.spin)
+        vj2, vk2 = mf.get_jk_mixed_range(mol, dm, 1, omega, hyb, alpha - hyb)
+        vj1, vk1 = mf.get_jk_mixed_range(mol, dm, 1, omega, hyb, alpha - hyb, j_total=True)
+        self.assertEqual(vj2.shape, (2, nao, nao))
+        self.assertEqual(vj1.shape, (nao, nao))
+        self.assertAlmostEqual(abs(vj1 - (vj2[0] + vj2[1])).max(), 0, 10)
+        self.assertAlmostEqual(abs(vk1 - vk2).max(), 0, 12)
+        # the J of each density is what the model gave before
+        get_mixed = type(mf).get_jk_mixed_range
+        def each(self, *args, j_total=False, **kwargs):
+            return get_mixed(self, *args, **kwargs)
+        with lib.temporary_env(type(mf), get_jk_mixed_range=each):
+            mf2 = dft.UKS(mol, xc='wb97x').RIJCOSX().set(conv_tol=1e-10)
+            mf2.with_df.grids_level_energy = None
+            e2 = mf2.kernel()
+        self.assertAlmostEqual(e, e2, 9)
+        # one restricted density: as without it
+        mfr = dft.RKS(mol.copy().set(spin=0, charge=-1).build(), xc='wb97x').RIJCOSX()
+        mfr.build()
+        dmr = mfr.get_init_guess()
+        vjr = mfr.get_jk_mixed_range(mfr.mol, dmr, 1, omega, hyb, alpha - hyb, j_total=True)[0]
+        self.assertAlmostEqual(abs(vjr - mfr.get_j(mfr.mol, dmr)).max(), 0, 10)
+
+        # the gradient
+        g = mf.Gradients().set(verbose=0)
+        gj2, gk2 = g.get_jk_mixed_range(mol, dm, omega, hyb, alpha - hyb)
+        gj1, gk1 = g.get_jk_mixed_range(mol, dm, omega, hyb, alpha - hyb, j_total=True)
+        self.assertEqual(gj2.shape, (2, 3, nao, nao))
+        self.assertEqual(gj1.shape, (3, nao, nao))
+        self.assertAlmostEqual(abs(gj1 - (gj2[0] + gj2[1])).max(), 0, 9)
+        self.assertAlmostEqual(abs(gj1.aux.sum((0,1)) - gj2.aux.sum((0,1))).max(), 0, 9)
+        self.assertAlmostEqual(abs(gk1 - gk2).max(), 0, 12)
+        de = g.kernel()
+        get_mixed_grad = type(g).get_jk_mixed_range
+        def each_grad(self, *args, j_total=False, **kwargs):
+            return get_mixed_grad(self, *args, **kwargs)
+        with lib.temporary_env(type(g), get_jk_mixed_range=each_grad):
+            de2 = mf.Gradients().set(verbose=0).kernel()
+        self.assertAlmostEqual(abs(de - de2).max(), 0, 9)
+
     def test_sgx_jk_blocks(self):
         # SGX J and K in several blocks of the grid (a small max_memory) as in one
         mol = gto.M(atom='O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587', basis='ccpvdz', verbose=0)

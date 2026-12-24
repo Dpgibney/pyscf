@@ -99,15 +99,19 @@ def get_veff(ks, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
             get_mixed = getattr(ks, 'get_jk_mixed_range', None)
             if get_mixed is not None:
                 # hyb K + (alpha - hyb) K_LR from one evaluation of the integrals
-                # (seminumerical exchange with the mixed-range operator)
-                vj, vk = get_mixed(mol, _dm, hermi, omega, hyb, alpha - hyb)
+                # (seminumerical exchange with the mixed-range operator); a fitted J
+                # of the sum of the two densities, which is all that is used of it
+                # (one fit, not two)
+                vj, vk = get_mixed(mol, _dm, hermi, omega, hyb, alpha - hyb, j_total=True)
             if vk is None:
                 vj, vk = ks.get_jk(mol, _dm, hermi)
                 vk *= hyb
                 vklr = ks.get_k(mol, _dm, hermi, omega=omega)
                 vklr *= (alpha - hyb)
                 vk += vklr
-        vj = vj[0] + vj[1]
+        if numpy.ndim(vj) == numpy.ndim(_dm):
+            # the J of each density (not that of their sum)
+            vj = vj[0] + vj[1]
         if incremental_jk:
             vj += vhf_last.vj
             vk += vhf_last.vk
