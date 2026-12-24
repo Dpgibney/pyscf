@@ -410,6 +410,137 @@ H  0. 0.757  0.587''', basis='sto3g')
         e_tot = _energy_with_solvent(scf.RHF(mol), 'C-PCM')
         assert numpy.abs(e_tot - -100.0632200433) < 1e-10
 
+class FittedSurfaceTerms(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from pyscf import df
+        cls.mol = gto.M(atom='O 0 0 0.1173; H 0 0.7572 -0.4692; H 0 -0.7572 -0.4692; F 0.3 0.2 2.1',
+                        basis='def2-svp', charge=-1, verbose=0)
+        # a density of the anion (in the gas phase)
+        cls.dm = dft.RKS(cls.mol, xc='pbe').RIJCOSX(auxbasis=df.aug_etb(cls.mol)).run().make_rdm1()
+
+    def _model(self, method, mol=None, xc='pbe', uks=False):
+        from pyscf import df
+        mol = mol or self.mol
+        mf = (dft.UKS if uks else dft.RKS)(mol, xc=xc).RIJCOSX(auxbasis=df.aug_etb(mol))
+        if method == 'SMD':
+            mf = mf.SMD()
+            mf.with_solvent.solvent = 'water'
+        else:
+            mf = mf.PCM()
+            mf.with_solvent.method = method
+            mf.with_solvent.eps = 78.3553
+        mf.with_solvent.lebedev_order = 11
+        return mf
+
+    def test_terms(self):
+        # The surface terms from the Coulomb fit: the exact ones within the fitting
+        # error; the same numbers from the J build of a Fock build (no pass of their
+        # own), from an incremental J build, and from passes of their own; the Fock
+        # term is the derivative of the energy; the solvent object of the model keeps
+        # its own charges
+        from pyscf import lib
+        from pyscf.df import df_jk
+        mol = self.mol
+        numpy.random.seed(7)
+        x = numpy.random.random((mol.nao, mol.nao)) - .5
+        x = x + x.T
+        for method in ('IEF-PCM', 'C-PCM', 'SS(V)PE', 'SMD'):
+            mf = self._model(method)
+            ws = mf.with_solvent
+            dm = self.dm
+            dm2 = dm + 1e-2 * x
+            e0, v0 = ws._get_vind(dm)
+            q0 = ws._intermediates['q_sym'].copy()
+            fitted = pcm.fitted_surface_terms(ws, mf)
+            self.assertIsInstance(fitted, pcm.FittedSurfaceTerms)
+            self.assertEqual(fitted.method, ws.method)
+            e1, v1 = fitted._get_vind(dm)
+            # the fitting error of this small basis: 2% of the energy of the term
+            # (-0.127 Eh), 4e-3 of the Fock term (0.27)
+            self.assertLess(abs(e1 - e0), .04 * abs(e0))
+            self.assertLess(abs(v1 - v0).max(), .04 * abs(v0).max())
+            self.assertLess(abs(fitted._intermediates['q_sym'] - q0).max(), .1 * abs(q0).max())
+            self.assertTrue(abs(e1 - e0) > 1e-9)
+            self.assertAlmostEqual(abs(ws._intermediates['q_sym'] - q0).max(), 0, 14)
+            # the two spin densities: the terms of their sum
+            e, v = fitted._get_vind(numpy.array([dm * .6, dm * .4]))
+            self.assertAlmostEqual(e, e1, 11)
+            # the derivative of the energy with the density matrix
+            d = 1e-4
+            e_p = pcm.fitted_surface_terms(ws, mf)._get_vind(dm + d * x)[0]
+            e_m = pcm.fitted_surface_terms(ws, mf)._get_vind(dm - d * x)[0]
+            self.assertAlmostEqual((e_p - e_m) / (2 * d), numpy.einsum('ij,ji', v1, x), 7)
+
+            # within a Fock build: the J build of its density makes the terms
+            passes = []
+            drv, drv_many = df_jk._RIJEngineData.drv, df_jk._RIJEngineData.drv_many
+            def spy(self, npass, *args):
+                passes.append(npass)
+                return drv(self, npass, *args)
+            def spy_many(self, npass, *args):
+                passes.append(npass)
+                return drv_many(self, npass, *args)
+            vj0 = df_jk.get_j(mf.with_df, dm, 1, mf.direct_scf_tol)
+            fitted = pcm.fitted_surface_terms(ws, mf)
+            with lib.temporary_env(df_jk._RIJEngineData, drv=spy, drv_many=spy_many):
+                with fitted.in_j_build(dm):
+                    self.assertTrue(mf.with_df._rij_engine.companion is fitted)
+                    vj = df_jk.get_j(mf.with_df, dm, 1, mf.direct_scf_tol)
+                self.assertIsNone(mf.with_df._rij_engine.companion)
+                self.assertFalse(hasattr(mf.with_df, '_rij_companion'))
+                e, v = fitted.kernel(dm)
+                self.assertEqual(passes, [1, 2])
+                self.assertAlmostEqual(abs(vj - vj0).max(), 0, 10)
+                self.assertAlmostEqual(e, e1, 11)
+                self.assertAlmostEqual(abs(v - v1).max(), 0, 10)
+                # an incremental J build: the change of the density from the last build
+                e_ref, v_ref = pcm.fitted_surface_terms(ws, mf)._get_vind(dm2)
+                del passes[:]
+                with fitted.in_j_build(dm2):
+                    df_jk.get_j(mf.with_df, dm2 - dm, 1, mf.direct_scf_tol)
+                e, v = fitted.kernel(dm2)
+                self.assertEqual(passes, [1, 2])
+                self.assertAlmostEqual(e, e_ref, 10)
+                self.assertAlmostEqual(abs(v - v_ref).max(), 0, 9)
+                # a build that makes no J of its density: the terms from the coefficients
+                # kept for it (one pass, the Fock term) or from two passes
+                del passes[:]
+                with fitted.in_j_build(dm2):
+                    pass
+                e, v = fitted.kernel(dm2)
+                self.assertEqual(passes, [2])
+                self.assertAlmostEqual(e, e_ref, 11)
+                del passes[:]
+                with fitted.in_j_build(dm):
+                    df_jk.get_j(mf.with_df, dm * .5, 1, mf.direct_scf_tol)
+                e, v = fitted.kernel(dm)
+                self.assertEqual(passes, [1, 2, 1, 2])
+                self.assertAlmostEqual(e, e1, 11)
+                self.assertAlmostEqual(abs(v - v1).max(), 0, 10)
+            self.assertAlmostEqual(abs(ws._intermediates['q_sym'] - q0).max(), 0, 14)
+
+    def test_where_not(self):
+        from pyscf import lib
+        mol = self.mol
+        mf = self._model('IEF-PCM')
+        ws = mf.with_solvent
+        self.assertIsNotNone(pcm.fitted_surface_terms(ws, mf))
+        # no Coulomb fit through the J-engine; a solvent that does not respond; another
+        # kind of solvent model; integrals beyond their share of max_memory
+        self.assertIsNone(pcm.fitted_surface_terms(ws, dft.RKS(mol, xc='pbe').PCM()))
+        self.assertIsNone(pcm.fitted_surface_terms(ws, dft.RKS(mol, xc='pbe').density_fit()))
+        with lib.temporary_env(mf.with_df, dfj=False):
+            self.assertIsNone(pcm.fitted_surface_terms(ws, mf))
+        with lib.temporary_env(ws, frozen=True):
+            self.assertIsNone(pcm.fitted_surface_terms(ws, mf))
+        self.assertIsNone(pcm.fitted_surface_terms(ddcosmo.DDCOSMO(mol), mf))
+        with lib.temporary_env(pcm, FIT_MEMORY=1e-9):
+            self.assertIsNone(pcm.fitted_surface_terms(ws, mf))
+        molc = gto.M(atom=mol.atom, basis='def2-svp', charge=-1, cart=True, verbose=0)
+        mfc = dft.RKS(molc, xc='pbe').RIJCOSX().PCM()
+        self.assertIsNone(pcm.fitted_surface_terms(mfc.with_solvent, mfc))
+
 class NamedSolvent(unittest.TestCase):
     def test_solvent_name(self):
         # issue #3413

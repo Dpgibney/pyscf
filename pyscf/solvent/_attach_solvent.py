@@ -140,6 +140,15 @@ class SCFWithSolvent(_Solvation):
         # whose matrices then count in the memory left to the J/K and XC
         # caches, which are sized at their own first calls.
         with_solvent = self.with_solvent
+        in_j_build = getattr(with_solvent, 'in_j_build', None)
+        if in_j_build is not None and not with_solvent.frozen:
+            # Surface terms from the fit of J (pcm.FittedSurfaceTerms): the J build
+            # of this potential makes them (the solvent's own data are made first,
+            # as below), and kernel returns them
+            with in_j_build(dm):
+                vhf = super().get_veff(mol, dm, *args, **kwargs)
+            with_solvent.e, with_solvent.v = with_solvent.kernel(dm)
+            return lib.tag_array(vhf, e_solvent=with_solvent.e, v_solvent=with_solvent.v)
         if not with_solvent.frozen:
             with_solvent.e, with_solvent.v = with_solvent.kernel(dm)
         e_solvent, v_solvent = with_solvent.e, with_solvent.v

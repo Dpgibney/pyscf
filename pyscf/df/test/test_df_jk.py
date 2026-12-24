@@ -243,6 +243,68 @@ class KnownValues(unittest.TestCase):
             with lib.temporary_env(df_jk._RIJEngineData, drv_many=None):
                 self.assertAlmostEqual(abs(df_jk.get_j(with_df, dms[0])-vj0[0]).max(), 0, 12)
 
+    def test_get_j_engine_companion(self):
+        # A companion of the fit (_RIJEngineData.get_j_with): it is given the fitted
+        # densities of the J build, and the potentials of the coefficients it returns
+        # come out of the pass that makes J, which is the J of a build without it
+        numpy.random.seed(4)
+        m = gto.M(atom=mol.atom, basis='cc-pvdz', verbose=0)
+        dms = numpy.random.random((2, m.nao, m.nao)) - .5
+        with_df = df.DF(m, auxbasis='weigend')
+        vj0 = df_jk.get_j(with_df, dms)
+        engine = with_df._rij_engine
+        class Companion:
+            v = None
+            def __init__(self, give=True):
+                self.give = give
+            def fitted_densities(self, engine, dms, rho):
+                self.dms, self.rho = dms, rho
+                if not self.give:
+                    return None
+                self.c = numpy.vstack((rho[0] - 2 * rho[-1],
+                                       numpy.cos(numpy.arange(rho.shape[1]))))
+                return self.c
+            def fitted_potentials(self, engine, v):
+                self.v = v
+        passes = []
+        drv, drv_many = df_jk._RIJEngineData.drv, df_jk._RIJEngineData.drv_many
+        def spy(self, npass, *args):
+            passes.append(npass)
+            return drv(self, npass, *args)
+        def spy_many(self, npass, *args):
+            passes.append(npass)
+            return drv_many(self, npass, *args)
+        for nset in (1, 2):
+            comp = Companion()
+            del passes[:]
+            with lib.temporary_env(engine, companion=comp):
+                with lib.temporary_env(df_jk._RIJEngineData, drv=spy, drv_many=spy_many):
+                    vj1 = df_jk.get_j(with_df, dms[:nset])
+            # one pass for the fit and one for all the potentials
+            self.assertEqual(passes, [1, 2])
+            self.assertEqual(vj1.shape, (nset, m.nao, m.nao))
+            self.assertAlmostEqual(abs(vj1 - vj0[:nset]).max(), 0, 10)
+            self.assertTrue(comp.dms is not None and len(comp.dms) == nset)
+            self.assertAlmostEqual(abs(comp.rho - engine.fit(dms[:nset])).max(), 0, 11)
+            self.assertEqual(comp.v.shape, (2, m.nao, m.nao))
+            self.assertAlmostEqual(abs(comp.v - engine.potentials(comp.c)).max(), 0, 10)
+            # the first coefficients are a combination of the fitted densities
+            self.assertAlmostEqual(abs(comp.v[0] - (vj0[0] - 2 * vj0[nset-1])).max(), 0, 9)
+        # a companion that takes nothing of the build
+        comp = Companion(give=False)
+        with lib.temporary_env(engine, companion=comp):
+            vj1 = df_jk.get_j(with_df, dms)
+        self.assertAlmostEqual(abs(vj1 - vj0).max(), 0, 11)
+        self.assertIsNone(comp.v)
+        self.assertIsNone(engine.companion)
+        self.assertTrue(with_df._rij_engine is engine)
+        # the two passes on their own
+        self.assertAlmostEqual(abs(engine.potentials(engine.fit(dms)) - vj0).max(), 0, 11)
+        self.assertTrue(df_jk._rij_engine_ok(with_df))
+        self.assertTrue(df_jk._rij_engine_of(with_df, with_df._rij_engine.direct_scf_tol) is engine)
+        mc = gto.M(atom=mol.atom, basis='cc-pvdz', cart=True, verbose=0)
+        self.assertFalse(df_jk._rij_engine_ok(df.DF(mc, auxbasis='weigend')))
+
     def test_get_j_cderi(self):
         # J only: the 3-center tensor is built when it fits in memory, otherwise
         # get_j evaluates the integrals. Both fit the same way.

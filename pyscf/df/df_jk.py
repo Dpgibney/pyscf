@@ -504,6 +504,14 @@ def _rij_engine_data(dfobj, mol, auxmol, direct_scf_tol):
 
 class _RIJEngineData:
     '''What the J-engine (rij_engine.c) keeps for a molecule and auxiliary basis'''
+    # A term that takes the fitted density from a J build with these data and gives
+    # a potential to its second pass (get_j_with), set for the build by its owner
+    # (solvent.pcm.FittedSurfaceTerms.in_j_build). Kept here and not on the fitting
+    # object: an attribute of that object goes into the copies made of it during
+    # the build (the range-separated twin of an SGX object), which stay and would
+    # keep the term and its integrals alive after the SCF.
+    companion = None
+
     def __init__(self, mol, auxmol, direct_scf_tol):
         from pyscf import gto
         from pyscf.scf import _vhf
@@ -638,11 +646,82 @@ class _RIJEngineData:
             vj[p0:p1] = v
         return vj
 
-    def get_j(self, dm):
+    def solve(self, gam):
+        '''The fitted densities of gam[..., naux] = (P|ij) D_ij: (P|Q)^-1 gam'''
+        gam = numpy.asarray(gam)
+        if self.j2c_type == 'cd':
+            return scipy.linalg.cho_solve(self.j2c, gam.T).T
+        return scipy.linalg.solve(self.j2c, gam.T).T
+
+    def get_j_with(self, dms, companion):
+        '''J of the density matrices dms[nset,nao,nao] with a companion of the
+        fit: companion.fitted_densities(self, dms, rho) is called with the fitted
+        densities rho[nset,naux] and returns None or further coefficients
+        c[m,naux]; their potentials (ij|P) c_P, [m,nao,nao], are made in the pass
+        that makes J and given to companion.fitted_potentials. A term that is
+        linear in the fitted density (the solvent's, see
+        solvent.pcm.fitted_surface_terms) then costs no pass over the integrals
+        of its own.'''
+        nset = len(dms)
+        rho = self.fit(dms)
+        extra = companion.fitted_densities(self, dms, rho)
+        if extra is None:
+            return self.potentials(rho)
+        naux = self.aux_loc[-1]
+        v = self.potentials(numpy.vstack((rho, numpy.asarray(extra).reshape(-1, naux))))
+        companion.fitted_potentials(self, v[nset:])
+        return v[:nset]
+
+    def fit(self, dms):
+        '''The fitted densities rho[nset,naux] of the density matrices
+        dms[nset,nao,nao]: the first pass over the integrals, (P|ij) D_ij, and
+        the solve with (P|Q)'''
+        nset = len(dms)
+        naux = self.aux_loc[-1]
+        c2s = self.c2s_ao
+        if c2s is None:
+            d = numpy.ascontiguousarray((dms + dms.transpose(0,2,1)) * .5)
+        else:
+            # a density at a time, by matrix products as get_j does: the
+            # temporaries of one density
+            d = numpy.empty((nset, c2s.shape[0], c2s.shape[0]))
+            for k, dm in enumerate(dms):
+                d[k] = lib.ddot(c2s, lib.ddot((dm + dm.T) * .5, c2s.T))
+        if nset == 1:
+            gam = self.drv(1, numpy.empty(naux), d[0], None, self.qaux)[None]
+        else:
+            gam = self.drv_many(1, numpy.empty((nset, naux)), d, None, self.qaux)
+        return self.solve(gam)
+
+    def potentials(self, cfit):
+        '''(ij|P) c_P, [nset,nao,nao], for the coefficients cfit[nset,naux]: the
+        second pass over the integrals'''
+        nao_cart = self.ao_loc[-1]
+        loc = self.aux_loc
+        c2s = self.c2s_ao
+        cfit = numpy.ascontiguousarray(cfit)
+        cmax = numpy.array([abs(cfit[:,i0:i1]).max() for i0, i1 in zip(loc[:-1], loc[1:])])
+        if len(cfit) == 1:
+            v = self.drv(2, numpy.empty((nao_cart, nao_cart)), None, cfit[0],
+                         self.qaux * cmax)[None]
+        else:
+            v = self.drv_many(2, numpy.empty((len(cfit), nao_cart, nao_cart)), None, cfit,
+                              self.qaux * cmax)
+        if c2s is not None:
+            vc, v = v, numpy.empty((len(cfit), c2s.shape[1], c2s.shape[1]))
+            for k in range(len(cfit)):
+                v[k] = lib.ddot(c2s.T, lib.ddot(vc[k], c2s))
+        return v
+
+    def get_j(self, dm, companion=None):
         dm = numpy.asarray(dm)
         dm_shape = dm.shape
         nao = dm_shape[-1]
         dms = dm.reshape(-1, nao, nao)
+        if companion is not None:
+            from pyscf.scf import _vhf
+            if hasattr(_vhf.libcvhf, 'RIJdrv_many'):
+                return self.get_j_with(dms, companion).reshape(dm_shape)
         if len(dms) >= RIJ_MANY_MIN:
             from pyscf.scf import _vhf
             if hasattr(_vhf.libcvhf, 'RIJdrv_many'):
@@ -670,7 +749,20 @@ class _RIJEngineData:
         return numpy.asarray(vj).reshape(dm_shape)
 
 
-def _get_j_engine(dfobj, dm, direct_scf_tol):
+def _rij_engine_ok(dfobj):
+    '''Whether get_j of dfobj goes through the J-engine: spherical AOs and
+    auxiliary functions (make_auxmol makes them Cartesian when mol.cart) and
+    the full-range operator'''
+    from pyscf.scf import _vhf
+    mol = dfobj.mol
+    return (RIJ_ENGINE and hasattr(_vhf.libcvhf, 'RIJdrv') and not mol.cart
+            and mol.omega == 0 and getattr(dfobj, 'omega', None) in (None, 0)
+            and (dfobj.auxmol is None or not dfobj.auxmol.cart))
+
+
+def _rij_engine_of(dfobj, direct_scf_tol):
+    '''The J-engine's data of dfobj for its molecule, auxiliary basis and
+    threshold, which it keeps: made here if it has none for them'''
     from pyscf.df import addons
     mol = dfobj.mol
     if dfobj.auxmol is None:
@@ -681,7 +773,12 @@ def _get_j_engine(dfobj, dm, direct_scf_tol):
     if data is None or not data.matches(mol, dfobj.auxmol, direct_scf_tol):
         data = _RIJEngineData(mol, dfobj.auxmol, direct_scf_tol)
         dfobj._rij_engine = data
-    return data.get_j(dm)
+    return data
+
+
+def _get_j_engine(dfobj, dm, direct_scf_tol):
+    data = _rij_engine_of(dfobj, direct_scf_tol)
+    return data.get_j(dm, data.companion)
 
 
 def get_j(dfobj, dm, hermi=0, direct_scf_tol=1e-13):
@@ -691,10 +788,7 @@ def get_j(dfobj, dm, hermi=0, direct_scf_tol=1e-13):
     t0 = t1 = (logger.process_clock(), logger.perf_counter())
 
     mol = dfobj.mol
-    # the J-engine takes spherical auxiliary functions (make_auxmol makes them Cartesian when mol.cart)
-    if (RIJ_ENGINE and hasattr(_vhf.libcvhf, 'RIJdrv') and not mol.cart
-            and mol.omega == 0 and getattr(dfobj, 'omega', None) in (None, 0)
-            and (dfobj.auxmol is None or not dfobj.auxmol.cart)):
+    if _rij_engine_ok(dfobj):
         try:
             vj = _get_j_engine(dfobj, dm, direct_scf_tol)
             logger.timer(dfobj, 'df-vj (J-engine)', *t0)

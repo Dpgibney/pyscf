@@ -21,10 +21,12 @@ PCM family solvent models
 '''
 
 import ctypes
+import contextlib
 import numpy
 import scipy
 import scipy.linalg
 from pyscf import lib
+from pyscf import __config__
 from pyscf.lib import logger
 from pyscf import gto
 from pyscf.dft import gen_grid
@@ -577,6 +579,251 @@ def _K_solve(pcmobj, b, trans=False):
         K = intermediates['K']
         intermediates['K_lu'] = scipy.linalg.lu_factor(K.T, overwrite_a=True, check_finite=False)
     return scipy.linalg.lu_solve(intermediates['K_lu'], b.T, trans=int(not trans)).T
+
+
+# The share of max_memory that the integrals of the auxiliary functions with the
+# surface charges may take (FittedSurfaceTerms); a model with more of them keeps
+# the exact surface terms
+FIT_MEMORY = getattr(__config__, 'solvent_pcm_fit_memory', .15)
+
+def fitted_surface_terms(pcmobj, mf):
+    '''The surface terms of the solvent model pcmobj from the Coulomb fit of the
+    model mf (FittedSurfaceTerms), as a solvent object for mf; None where
+    mf has no such fit (RI-J through the J-engine of df.df_jk: an SGX object
+    with dfj, spherical functions), pcmobj is not a PCM or SMD model that
+    responds to the density, or the integrals take more than FIT_MEMORY of
+    max_memory.'''
+    from pyscf.df import df_jk
+    from pyscf.scf import _vhf
+    dfobj = getattr(mf, 'with_df', None)
+    if (not isinstance(pcmobj, PCM) or pcmobj.frozen or dfobj is None
+            or not getattr(dfobj, 'dfj', False) or dfobj.mol is not pcmobj.mol
+            or not hasattr(_vhf.libcvhf, 'RIJdrv_many') or not df_jk._rij_engine_ok(dfobj)):
+        return None
+    if not pcmobj._intermediates:
+        pcmobj.build()
+    if dfobj.auxmol is None:
+        from pyscf.df import addons
+        dfobj.auxmol = addons.make_auxmol(dfobj.mol, dfobj.auxbasis)
+    naux = dfobj.auxmol.nao
+    ngrids = pcmobj.surface['grid_coords'].shape[0]
+    if naux * ngrids * 8e-6 > FIT_MEMORY * pcmobj.max_memory:
+        logger.info(pcmobj, 'The surface terms stay exact in the cheap model: the integrals of '
+                    '%d auxiliary functions with %d surface charges are %.0f MB, more than %g '
+                    'of max_memory', naux, ngrids, naux * ngrids * 8e-6, FIT_MEMORY)
+        return None
+    return FittedSurfaceTerms(pcmobj, mf)
+
+def _total_density(dm):
+    '''The density matrix that the surface terms are made of: the sum of the
+    two spin densities, as in PCM._get_vind'''
+    dm = numpy.asarray(dm).view(numpy.ndarray)
+    if dm.ndim == 3:
+        return dm[0] + dm[1] if len(dm) == 2 else dm[0]
+    return dm
+
+def _same_density(a, b):
+    return a.shape == b.shape and abs(a - b).max() < 1e-12
+
+class FittedSurfaceTerms(lib.StreamObject):
+    '''The surface terms of a PCM or SMD model for an SCF model whose J is
+    fitted (RI-J), made from that fit. With the fitted density rho_P of the
+    density matrix, D_ij |ij) ~ rho_P |P), and M_Ps = (P|s) the integrals of the
+    auxiliary functions with the surface charges,
+
+    * the potential of the density at the surface is rho M, in place of
+      D_ij (ij|s), and
+    * the Fock term of the surface charges q is -(ij|P) c_P with
+      c = (P|Q)^-1 M q, in place of -(ij|s) q_s:
+
+    the derivative of the energy of the first with the density matrix, so the
+    SCF of such a model is variational. Within a Fock build (in_j_build) the
+    J build that fits the density hands its coefficients to this object and
+    makes the Fock term in its second pass, with J (fitted_densities and
+    fitted_potentials, called by df.df_jk._RIJEngineData.get_j_with): the two
+    passes over the surface integrals that PCM._get_vind makes for every build
+    are then no pass at all. An incremental J build fits the change of the
+    density; the coefficients of the last build are kept for it. Where a Fock
+    build makes no J of its density, kernel makes the terms with two passes of
+    the fit of its own.
+
+    The surface, its matrices and the solver of the charges are those of
+    pcmobj, which this object leaves as it finds it: the charges and potentials
+    of its densities are kept here (_intermediates), not in pcmobj's. The terms
+    differ from the exact ones by the fitting error (with aug_etb the energy
+    of the term by 1e-5 to 1e-4 Eh for neutral molecules of 24 to 57 atoms in
+    def2-TZVP(D), its change with the density by 1e-7 Eh; by 2.5e-3 Eh for an
+    anion in def2-SVP): for a cheap model whose SCF another model corrects
+    (scf.two_level), not for a final energy.
+    '''
+    _keys = {'base', 'mol', 'with_df', 'direct_scf_tol', 'frozen',
+             'equilibrium_solvation', 'e', 'v'}
+
+    def __init__(self, pcmobj, mf):
+        self.base = pcmobj
+        self.mol = pcmobj.mol
+        self.stdout = pcmobj.stdout
+        self.verbose = pcmobj.verbose
+        self.max_memory = pcmobj.max_memory
+        self.with_df = mf.with_df
+        self.direct_scf_tol = mf.direct_scf_tol
+        self.frozen = False
+        self.equilibrium_solvation = pcmobj.equilibrium_solvation
+        self.e = None
+        self.v = None
+        self._dm = None
+        self._intermediates = {}
+        # (P|s), and the auxiliary molecule and surface it was made for
+        self._m = self._m_of = None
+        # the total density of the last build and its fitted coefficients
+        self._fit = None
+        # the total density of the Fock build under way, what its J build left to finish in
+        # the second pass, and what it delivered
+        self._build = self._pending = self._result = None
+
+    @property
+    def method(self):
+        return self.base.method
+
+    @property
+    def surface(self):
+        return self.base.surface
+
+    def dump_flags(self, verbose=None):
+        self.base.dump_flags(verbose)
+        logger.info(self, 'surface terms from the fitted density (RI-J) of the model')
+        return self
+
+    def get_cds(self):
+        return self.base.get_cds()
+
+    def reset(self, mol=None):
+        if mol is not None:
+            self.mol = mol
+        self._m = self._m_of = self._fit = None
+        self._build = self._pending = self._result = None
+        self._intermediates = {}
+        return self
+
+    def _engine(self):
+        from pyscf.df import df_jk
+        return df_jk._rij_engine_of(self.with_df, self.direct_scf_tol)
+
+    def prepare(self):
+        '''The surface and the factors of its matrix K, of the solvent model,
+        and (P|s): before the J and K caches of a Fock build are sized, as the
+        first call of a solvent model in SCFWithSolvent.get_veff. Returns the
+        J-engine's data and (P|s).'''
+        base = self.base
+        if not base._intermediates:
+            base.build()
+        im = base._intermediates
+        ngrids = base.surface['grid_coords'].shape[0]
+        if 'K_lu' not in im and 'K_cho' not in im:
+            _K_solve(base, numpy.zeros((1, ngrids)))
+        engine = self._engine()
+        made_of = (engine.auxmol, base.surface)
+        if self._m is None or self._m_of[0] is not made_of[0] or self._m_of[1] is not made_of[1]:
+            t0 = (logger.process_clock(), logger.perf_counter())
+            auxmol = engine.auxmol
+            surface = base.surface
+            fakemol = gto.fakemol_for_charges(surface['grid_coords'],
+                                              expnt=surface['charge_exp']**2)
+            self._m = gto.mole.intor_cross(auxmol._add_suffix('int2c2e'), auxmol, fakemol)
+            self._m_of = made_of
+            self._fit = None
+            logger.timer_debug1(self, 'the integrals of %d auxiliary functions with %d surface '
+                                'charges' % self._m.shape, *t0)
+        return engine, self._m
+
+    def _charges(self, c):
+        '''For the fitted coefficients c of a density: the energy of the term,
+        the charges, their symmetrized form and the potential at the surface'''
+        base = self.base
+        v_grids = base.v_grids_n - numpy.dot(c, self._m)
+        q, q_sym = base._get_q(v_grids[None])
+        e = 0.5 * numpy.dot(q_sym[0], v_grids)
+        return e, q[0], q_sym[0], v_grids
+
+    def _keep(self, dm, c, q, q_sym, v_grids):
+        self._fit = (numpy.array(dm), c)
+        self._intermediates = {'q': q, 'q_sym': q_sym, 'v_grids': v_grids, 'dm': self._fit[0]}
+
+    @contextlib.contextmanager
+    def in_j_build(self, dm):
+        '''For the Fock build of the density dm that runs within: its J build,
+        of dm or of its change from the density of the last build, gives the
+        surface terms of dm, which kernel(dm) then returns'''
+        # the J-engine's data of the fitting object, which its J build of the same
+        # threshold takes: the companion is theirs for the build, not the fitting
+        # object's, whose copies would keep it
+        engine = self.prepare()[0]
+        self._build = _total_density(dm)
+        self._pending = self._result = None
+        engine.companion = self
+        try:
+            yield self
+        finally:
+            engine.companion = None
+            self._build = self._pending = None
+
+    def fitted_densities(self, engine, dms, rho):
+        '''Called by the J build with the fitted densities rho[nset,naux] of
+        its density matrices dms. If their sum is the density of the Fock build,
+        or its change from the last one, the coefficients c of the Fock term
+        of the charges for the second pass; otherwise None.'''
+        dm = self._build
+        if dm is None or engine.auxmol is not self._m_of[0]:
+            return None
+        d = _total_density(dms) if len(dms) <= 2 else None
+        if d is None:
+            return None
+        c = rho[0] if len(rho) == 1 else rho[0] + rho[1]
+        if _same_density(d, dm):
+            pass
+        elif self._fit is not None and _same_density(d, dm - self._fit[0]):
+            c = c + self._fit[1]
+        else:
+            return None
+        e, q, q_sym, v_grids = self._charges(c)
+        self._pending = (dm, c, e, q, q_sym, v_grids)
+        return engine.solve(numpy.dot(self._m, q_sym))[None]
+
+    def fitted_potentials(self, engine, v):
+        '''Called by the J build with (ij|P) c_P of fitted_densities'''
+        dm, c, e, q, q_sym, v_grids = self._pending
+        self._pending = None
+        self._keep(dm, c, q, q_sym, v_grids)
+        self._result = (self._fit[0], e, -v[0])
+
+    def kernel(self, dm):
+        '''The energy and the Fock term of the surface charges of dm: those
+        the J build of its Fock build made (in_j_build), or from passes of
+        their own'''
+        self._dm = dm
+        result, self._result = self._result, None
+        if result is not None and _same_density(_total_density(dm), result[0]):
+            self.e, self.v = result[1:]
+        else:
+            self.e, self.v = self._get_vind(dm)
+        logger.info(self, '%s (fitted density) E_diel = %.15g', self.base.__class__.__name__,
+                    self.e)
+        return self.e, self.v
+
+    def _get_vind(self, dms):
+        '''As PCM._get_vind, with the fit's integrals: the density is fitted
+        (unless it is the one of the last build) and the Fock term made in a
+        pass of its own'''
+        engine, m = self.prepare()
+        dm = _total_density(dms)
+        if self._fit is not None and _same_density(dm, self._fit[0]):
+            c = self._fit[1]
+        else:
+            c = engine.fit(dm[None])[0]
+        e, q, q_sym, v_grids = self._charges(c)
+        vmat = -engine.potentials(engine.solve(numpy.dot(m, q_sym))[None])[0]
+        self._keep(dm, c, q, q_sym, v_grids)
+        return e, vmat
 
 
 class PCM(lib.StreamObject):
