@@ -793,10 +793,15 @@ class TDBase(lib.StreamObject):
     deg_eia_thresh = getattr(__config__, 'tdscf_rhf_TDDFT_deg_eia_thresh', 1e-3)
     # Whether to skip computing NLC response in TDDFT
     exclude_nlc = True
+    # Number of orbital energy gaps in the initial guess in addition to nstates.
+    # Trial vectors stay in the irreps of the initial guess. States of an irrep
+    # that the guess does not cover are missed.
+    extra_guess = getattr(__config__, 'tdscf_rhf_TDA_extra_guess', 4)
 
     _keys = {
         'conv_tol', 'nstates', 'singlet', 'lindep', 'level_shift',
         'max_cycle', 'mol', 'chkfile', 'frozen', 'wfnsym', 'converged', 'e', 'xy',
+        'extra_guess',
     }
 
     def __init__(self, mf, frozen=None):
@@ -848,6 +853,7 @@ class TDBase(lib.StreamObject):
         else:
             log.info('nstates = %d triplet', self.nstates)
         log.info('deg_eia_thresh = %.3e', self.deg_eia_thresh)
+        log.info('extra_guess = %d', self.extra_guess)
         log.info('wfnsym = %s', self.wfnsym)
         log.info('conv_tol = %g', self.conv_tol)
         log.info('eigh lindep = %g', self.lindep)
@@ -1045,7 +1051,7 @@ class TDA(TDBase):
         x0sym = None
         if x0 is None:
             x0, x0sym = self.get_init_guess(
-                self._scf, self.nstates, return_symmetry=True)
+                self._scf, self.nstates + self.extra_guess, return_symmetry=True)
         elif mol.symmetry:
             x_sym = _get_x_sym_table(self).ravel()
             x0sym = [_guess_wfnsym_id(self, x_sym, x) for x in x0]
@@ -1251,7 +1257,7 @@ class TDHF(TDBase):
         x0sym = None
         if x0 is None:
             x0, x0sym = self.get_init_guess(
-                self._scf, self.nstates, return_symmetry=True)
+                self._scf, self.nstates + self.extra_guess, return_symmetry=True)
         elif mol.symmetry:
             x_sym = y_sym = _get_x_sym_table(self).ravel()
             x_sym = numpy.append(x_sym, y_sym)

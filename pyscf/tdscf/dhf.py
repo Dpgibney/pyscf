@@ -439,7 +439,7 @@ class TDA(TDBase):
             return w[idx], v[:,idx], idx
 
         if x0 is None:
-            x0 = self.get_init_guess(self._scf, self.nstates)
+            x0 = self.get_init_guess(self._scf, self.nstates + self.extra_guess)
 
         self.converged, self.e, x1 = lr_eigh(
             vind, x0, precond, tol_residual=self.conv_tol, lindep=self.lindep,
@@ -562,7 +562,7 @@ class TDHF(TDBase):
                                                       real_eigenvectors=False)
 
         if x0 is None:
-            x0 = self.get_init_guess(self._scf, self.nstates)
+            x0 = self.get_init_guess(self._scf, self.nstates + self.extra_guess)
 
         self.converged, w, x1 = lr_eig(
             vind, x0, precond, tol_residual=self.conv_tol, lindep=self.lindep,

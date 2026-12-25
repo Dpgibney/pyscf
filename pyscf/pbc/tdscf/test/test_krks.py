@@ -152,7 +152,7 @@ class DiamondPBE0(unittest.TestCase):
 
     def test_tda_singlet(self):
         ref = [[9.3936718451, 9.4874866060]]
-        td = self.kernel('TDA', ref)
+        td = self.kernel('TDA', ref, conv_tol=1e-6)
         a0, _ = td.get_ab(kshift=0)
         nk, no, nv = a0.shape[:3]
         eref = np.linalg.eigvalsh(a0.reshape(nk*no*nv,-1))[:4]

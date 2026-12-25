@@ -139,6 +139,18 @@ class Diamond(unittest.TestCase):
         ref = [[5.9794378466]]
         self.kernel(tdscf.KTDHF, ref, [0], singlet=False)
 
+    def test_extra_guess(self):
+        # The lowest orbital energy gap does not contribute to the lowest state
+        cell = self.cell
+        mf = scf.KRHF(cell, cell.make_kpts((2,2,1))).rs_density_fit(auxbasis='weigend').run()
+        a, b = tdscf.KTDA(mf).get_ab()
+        ref = np.linalg.eigvalsh(a.reshape(np.prod(a.shape[:3]), -1))[0]
+        e = tdscf.KTDA(mf).set(nstates=1).kernel()[0]
+        self.assertAlmostEqual(e[0][0], ref, 5)
+        ref = diagonalize(a, b)[0]
+        e = tdscf.KTDHF(mf).set(nstates=1).kernel()[0]
+        self.assertAlmostEqual(e[0][0], ref, 5)
+
 
 class WaterBigBox(unittest.TestCase):
     ''' Match molecular CIS

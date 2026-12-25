@@ -73,6 +73,25 @@ class KnownValues(unittest.TestCase):
         dip = td.transition_dipole()
         self.assertAlmostEqual(abs(dip).max(), 0, 8)
 
+    def test_extra_guess(self):
+        # The lowest orbital energy gaps do not cover the irreps of the lowest
+        # states: S1 of formamide (n->pi*), S2 of formaldehyde
+        formamide = '''C -.158 .388 0; O -1.198 -.247 0; N 1.076 -.170 0
+                       H -.150 1.486 0; H 1.180 -1.170 0; H 1.900 .400 0'''
+        formaldehyde = 'O 0 0 .6; C 0 0 -.6; H 0 .94 -1.19; H 0 -.94 -1.19'
+        for atom, nstates in ((formamide, 1), (formaldehyde, 3)):
+            mf = gto.M(atom=atom, basis='631g', verbose=0).RHF().run(conv_tol=1e-10)
+            a, b = mf.TDA().get_ab()
+            nov = a.shape[0] * a.shape[1]
+            a = a.reshape(nov, nov)
+            b = b.reshape(nov, nov)
+            ref = np.linalg.eigvalsh(a)[:nstates]
+            e = mf.TDA().kernel(nstates=nstates)[0]
+            self.assertAlmostEqual(abs(e - ref).max(), 0, 6)
+            ref = np.sort(np.linalg.eigvals((a-b).dot(a+b)).real)[:nstates]**.5
+            e = mf.TDHF().kernel(nstates=nstates)[0]
+            self.assertAlmostEqual(abs(e - ref).max(), 0, 6)
+
     def test_symmetry_init_guess(self):
         mol = gto.M(atom='N 0 0 0; N 0 0 1.2', basis='631g', symmetry='D2h')
         mf = mol.RHF.run()

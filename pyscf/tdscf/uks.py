@@ -145,7 +145,7 @@ class CasidaTDDFT(TDDFT, TDA):
         x0sym = None
         if x0 is None:
             x0, x0sym = self.get_init_guess(
-                self._scf, self.nstates, return_symmetry=True)
+                self._scf, self.nstates + self.extra_guess, return_symmetry=True)
         elif mol.symmetry:
             x_sym_a, x_sym_b = uhf._get_x_sym_table(self)
             x_sym = numpy.append(x_sym_a.ravel(), x_sym_b.ravel())
