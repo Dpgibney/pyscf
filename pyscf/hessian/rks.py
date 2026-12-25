@@ -2137,6 +2137,25 @@ def _even_batch(n, batch):
     '''The size of the fewest batches of at most batch items that cover n items, evened out'''
     return -(-n // -(-n // batch))
 
+def _vnlc_resp_mo_sizes(nset, nao, nq, ngrids, max_memory):
+    '''How get_vnlc_resp_mo divides nset dms of nq orbitals for ngrids points: the dms of a group, the
+    points of a block, the dms of a batch of the matrices, and the MB of the arrays of these sizes'''
+    group = _even_batch(nset, max(1, int(max_memory*.6e6 / (7 * ngrids * 8))))
+    # rho and nabla rho, or the potentials, of a group on a block of points in a tenth of max_memory
+    ngemm = numint.BLKSIZE * numint.GEMM_NBLK
+    blksize = max(1, min(int(max_memory*.1e6 / (8 * group * 4 * ngemm)), 300)) * ngemm
+    nparts = numint.STREAMS_PER_THREAD * lib.num_threads()
+    batch = _even_batch(group, max(1, int(max_memory*.25e6 / (8 * (nparts+1) * nao * nq))))
+    memory = group * (7 * ngrids + 4 * min(blksize, ngrids)) + batch * (nparts+1) * nao * nq
+    return group, blksize, batch, memory * 8e-6
+
+def vnlc_resp_mo_memory(mf, nset, nq, max_memory):
+    '''MB of the arrays of get_vnlc_resp_mo for nset dms of nq orbitals'''
+    grids = _vv10_response_grids(mf)
+    if grids.coords is None:
+        grids.build(with_non0tab=True)
+    return _vnlc_resp_mo_sizes(nset, mf.mol.nao, nq, grids.weights.size, max_memory)[3]
+
 def get_vnlc_resp_mo(mf, mol, mo_coeff, mo_occ, a, max_memory, out, ao_out=False):
     """
         out[k] += P^T v[k] Q (P = mo_coeff, Q the occupied orbitals) for the VV10 responses v[k] that
@@ -2168,10 +2187,7 @@ def get_vnlc_resp_mo(mf, mol, mo_coeff, mo_occ, a, max_memory, out, ao_out=False
     nset, nq = len(a), mocc.shape[1]
     mask = vv.mask
 
-    group = _even_batch(nset, max(1, int(max_memory*.6e6 / (7 * vv.ngrids * 8))))
-    # rho and nabla rho, or the potentials, of a group on a block of points in a tenth of max_memory
-    ngemm = numint.BLKSIZE * numint.GEMM_NBLK
-    blksize = max(1, min(int(max_memory*.1e6 / (8 * group * 4 * ngemm)), 300)) * ngemm
+    group, blksize, max_batch, _ = _vnlc_resp_mo_sizes(nset, nao, nq, vv.ngrids, max_memory)
     def blocks():
         '''The blocks of points: (ip0, ip1) on the grids, the mask on them and (p0, p1) in the arrays on the mask'''
         p1 = 0
@@ -2180,8 +2196,6 @@ def get_vnlc_resp_mo(mf, mol, mo_coeff, mo_occ, a, max_memory, out, ao_out=False
             p0, p1 = p1, p1 + numpy.count_nonzero(on)
             yield ip0, ip1, on, p0, p1
 
-    nparts = numint.STREAMS_PER_THREAD * lib.num_threads()
-    max_batch = max(1, int(max_memory*.25e6 / (8 * (nparts+1) * nao * nq)))
     for g0, g1 in lib.prange(0, nset, group):
         n = g1 - g0
         rho_t = numpy.empty((n, vv.ngrids))

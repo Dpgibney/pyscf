@@ -38,12 +38,15 @@ from pyscf.grad import uhf
 
 def hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
               mo1=None, mo_e1=None, h1ao=None,
-              atmlst=None, max_memory=4000, verbose=None):
+              atmlst=None, max_memory=None, verbose=None):
     log = logger.new_logger(hessobj, verbose)
     time0 = t1 = (logger.process_clock(), logger.perf_counter())
 
     mol = hessobj.mol
     mf = hessobj.base
+    # the limit of the process for the CPHF equations (solve_mo1), and that of the other terms
+    cphf_memory = mf.max_memory if max_memory is None else max_memory
+    if max_memory is None: max_memory = 4000
     if mo_energy is None: mo_energy = mf.mo_energy
     if mo_occ is None:    mo_occ = mf.mo_occ
     if mo_coeff is None:  mo_coeff = mf.mo_coeff
@@ -61,15 +64,15 @@ def hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
             h1ao = hessobj.make_h1(mo_coeff, mo_occ, None, atmlst, log)
         else:
             h1ao, h1occ = split(hessobj, mo_coeff, mo_occ, None, atmlst, log)
-        h1ao = tuple(rhf_hess._h1ao_out_of_core(h, mf.max_memory, log) for h in h1ao)
+        h1ao = tuple(rhf_hess._h1ao_out_of_core(h, mf.max_memory, log, nspin=2) for h in h1ao)
         t1 = log.timer_debug1('making H1', *time0)
     if mo1 is None or mo_e1 is None:
         if h1occ is None:
             mo1, mo_e1 = hessobj.solve_mo1(mo_energy, mo_coeff, mo_occ, h1ao,
-                                           None, atmlst, max_memory, log)
+                                           None, atmlst, cphf_memory, log)
         else:
             mo1, mo_e1 = hessobj.solve_mo1(mo_energy, mo_coeff, mo_occ, h1ao,
-                                           None, atmlst, max_memory, log, h1occ=h1occ)
+                                           None, atmlst, cphf_memory, log, h1occ=h1occ)
         t1 = log.timer_debug1('solving MO1', *t1)
     # as hessian.rhf.hess_elec: the terms of these orbitals to second order in the residuals
     de2_second_order = rhf_hess._take_second_order(hessobj, mo1)
@@ -203,7 +206,7 @@ def make_h1(hessobj, mo_coeff, mo_occ, chkfile=None, atmlst=None, verbose=None):
     return (h1aoa,h1aob)
 
 def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
-              fx=None, atmlst=None, max_memory=4000, verbose=None,
+              fx=None, atmlst=None, max_memory=None, verbose=None,
               max_cycle=50, level_shift=0, residual_tol=None, scale_trials=False,
               h1occ=None, two_level=None, second_order=None):
     '''As hessian.rhf.solve_mo1 for the orbitals of each spin. h1occ = (h1occa, h1occb): a part of
@@ -215,6 +218,7 @@ def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
     if atmlst is None: atmlst = range(mol.natm)
 
     nao, nmo = mo_coeff[0].shape
+    nmob = mo_coeff[1].shape[1]
     mocca = mo_coeff[0][:,mo_occ[0]>0]
     moccb = mo_coeff[1][:,mo_occ[1]>0]
     nocca = mocca.shape[1]
@@ -228,9 +232,10 @@ def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
     def _ao2mo(mat, mo_coeff, mocc):
         return numpy.asarray([reduce(numpy.dot, (mo_coeff.T, x, mocc)) for x in mat])
 
-    mem_now = lib.current_memory()[0]
-    max_memory = max(2000, max_memory*.9-mem_now)
-    blksize = max(2, int(max_memory*1e6/8 / (nao*(nocca+noccb)*3*6)))
+    blksize = rhf_hess._cphf_block_atoms(len(atmlst), nao, [nmo, nmob], [nocca, noccb],
+                                         residual_tol or mf.conv_tol_cpscf,
+                                         fx if two_level is None else two_level[0],
+                                         mf.max_memory if max_memory is None else max_memory, log)
     mo1sa = [None] * mol.natm
     mo1sb = [None] * mol.natm
     e1sa = [None] * mol.natm
@@ -258,6 +263,7 @@ def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
 
         h1vo = (numpy.vstack(h1voa), numpy.vstack(h1vob))
         s1vo = (numpy.vstack(s1voa), numpy.vstack(s1vob))
+        s1voa = s1vob = h1voa = h1vob = None
         if residual_tol is None:
             tol = mf.conv_tol_cpscf * (ia1 - ia0)
             mo1, e1 = ucphf.solve(fx, mo_energy, mo_occ, h1vo, s1vo,
@@ -328,6 +334,8 @@ def gen_vind(mf, mo_coeff, mo_occ, xc_single=False):
             v1vo[i,:nmoa*nocca] = reduce(numpy.dot, (mo_coeff[0].T, v1[0,i], mocca)).ravel()
             v1vo[i,nmoa*nocca:] = reduce(numpy.dot, (mo_coeff[1].T, v1[1,i], moccb)).ravel()
         return v1vo
+    if vind_mo is not None:
+        fx.memory = vind_mo.memory
     return fx
 
 
@@ -416,7 +424,7 @@ class Hessian(rhf_hess.HessianBase):
     gen_hop = gen_hop
 
     def solve_mo1(self, mo_energy, mo_coeff, mo_occ, h1ao,
-                  fx=None, atmlst=None, max_memory=4000, verbose=None, h1occ=None):
+                  fx=None, atmlst=None, max_memory=None, verbose=None, h1occ=None):
         # as rhf.HessianBase.solve_mo1
         residual_tol = rhf_hess._cphf_residual_tol(self)
         scale_trials = (fx is None and not self.sgx_response

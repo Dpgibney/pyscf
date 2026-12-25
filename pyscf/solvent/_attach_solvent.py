@@ -80,6 +80,8 @@ def _solvent_vind_mo(mf, vind_mo, mo_coeff, mo_occ, is_uhf):
                     v1mo[k][p0:p1] += vk.reshape(v1mo[k][p0:p1].shape)
             solvent_mo(dm_of, nset, mo_coeff[0].shape[0], add)
             return v1mo
+    # a chunk of 8 dms for the solvent takes less than the terms of vind_mo do
+    vind_mo_with_solvent.memory = vind_mo.memory
     return vind_mo_with_solvent
 
 def _for_scf(mf, solvent_obj, dm=None):

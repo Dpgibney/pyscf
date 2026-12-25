@@ -21,9 +21,10 @@ from unittest import mock
 import numpy
 from pyscf import gto, dft, lib
 from pyscf.dft import numint
-from pyscf.scf import _response_functions
+from pyscf.scf import _response_functions, cphf
 from pyscf.hessian import rhf as rhf_hess
 from pyscf.hessian import rks as rks_hess
+from pyscf.hessian import uhf as uhf_hess
 
 
 def setUpModule():
@@ -246,6 +247,13 @@ class KnownValues(unittest.TestCase):
         log = mock.Mock()
         self.assertIs(rhf_hess._h1ao_out_of_core(h1ao, 1e9, log), h1ao)
         self.assertIsInstance(rhf_hess._h1ao_out_of_core(h1ao, 1, log), rhf_hess._H1aoFile)
+        # in memory where the CPHF equations of all atoms fit beside the matrices of both spins
+        size = numpy.asarray([h for h in h1ao if h is not None]).nbytes * 1e-6
+        with lib.temporary_env(lib, current_memory=lambda: (100., 100.)):
+            for nspin in (1, 2):
+                for more, cls in ((-.1, rhf_hess._H1aoFile), (.1, type(h1ao))):
+                    h = rhf_hess._h1ao_out_of_core(h1ao, 100 + (5 + more) * size * nspin, log, nspin)
+                    self.assertIsInstance(h, cls)
 
     def test_hessian_out_of_core(self):
         ref = mf.Hessian().kernel()
@@ -399,7 +407,58 @@ class UKSKnownValues(unittest.TestCase):
 
 
 class CPHFBlocks(unittest.TestCase):
-    '''How the arrays of the CPHF equations are divided under max_memory'''
+    '''The atoms whose CPHF equations are solved together (hessian.rhf._cphf_block_atoms)'''
+    hexagon = [(numpy.cos(k * numpy.pi / 3), numpy.sin(k * numpy.pi / 3)) for k in range(6)]
+
+    def test_block_atoms(self):
+        # the fewest blocks that fit under max_memory, evened out
+        resident = 1000.
+        nao, nmos, noccs = 500, [500, 480], [60, 50]
+        def fx(mo1):
+            return mo1
+        fx.memory = lambda nset: 200 + nset
+        def memory(natm, total):
+            return rhf_hess._cphf_memory(3*natm, 3*(total-natm), nao, nmos, noccs, 1e-4, fx)
+        def blocks(natm, max_memory):
+            log = mock.Mock()
+            with lib.temporary_env(lib, current_memory=lambda: (resident, resident)):
+                n = rhf_hess._cphf_block_atoms(natm, nao, nmos, noccs, 1e-4, fx, max_memory, log)
+            return n, log.info.call_args
+        share = rhf_hess.CPHF_MEMORY_SHARE
+        for natm in (30, 57):
+            seen = []
+            for max_memory in range(1100, 3300, 20):
+                n, line = blocks(natm, max_memory)
+                nblock = -(-natm // n)
+                self.assertEqual(n, -(-natm // nblock))
+                fits = resident + memory(n, natm) <= share * max_memory
+                self.assertTrue(fits or n <= rhf_hess.CPHF_MIN_ATOMS)
+                if nblock > 1:
+                    larger = -(-natm // (nblock - 1))
+                    self.assertGreater(resident + memory(larger, natm), share * max_memory)
+                # the line of the output, and the max_memory that it names for one block
+                text = line.args[0] % line.args[1:]
+                if nblock == 1:
+                    self.assertIn('all %d atoms together' % natm, text)
+                else:
+                    self.assertIn('%d atoms in %d blocks of up to %d' % (natm, nblock, n), text)
+                    self.assertEqual(blocks(natm, line.args[-1] + 1)[0], natm)
+                seen.append(nblock)
+            self.assertEqual(seen, sorted(seen, reverse=True))
+            self.assertEqual(seen[-1], 1)
+            self.assertEqual(set(seen), set(range(1, -(-natm // rhf_hess.CPHF_MIN_ATOMS) + 1)))
+        # nothing fits: CPHF_MIN_ATOMS atoms or a little less
+        self.assertEqual(rhf_hess.CPHF_MIN_ATOMS, 8)
+        self.assertEqual(blocks(57, 1)[0], 8)
+        self.assertEqual(blocks(12, 1)[0], 6)
+        for natm in (0, 1, 8):
+            self.assertEqual(blocks(natm, 1)[0], 8)
+        # a response function that does not tell its memory: the AO matrices of all densities
+        del fx.memory
+        self.assertGreater(memory(10, 10), 5 * 30 * 2 * nao**2 * 8e-6)
+        # a tighter tolerance takes more trial vectors
+        args = 30, 0, nao, nmos, noccs
+        self.assertGreater(rhf_hess._cphf_memory(*args, 1e-8, fx), rhf_hess._cphf_memory(*args, 1e-4, fx))
 
     def test_xc_passes(self):
         # the sets of a pass of the XC response: as few passes as half of max_memory allows,
@@ -420,6 +479,98 @@ class CPHFBlocks(unittest.TestCase):
         fused.mo_chunk = lambda *args: chunk(fused, *args)
         fused.max_memory = 2 * 71.5 * one
         self.assertAlmostEqual(numint._FusedXC.mo_memory(fused, 87, nq), 44 * one, 9)
+
+    def test_solver_memory(self):
+        # _cphf_memory against the peak of numpy's allocations in solve_mo1, for a response
+        # function that takes nothing but the arrays that every one has
+        import tracemalloc
+        atom = [['C', (2.63 * x, 2.63 * y, 0)] for x, y in self.hexagon]
+        atom += [['H', (4.69 * x, 4.69 * y, 0)] for x, y in self.hexagon]
+        rng = numpy.random.default_rng(2)
+        for spin in (0, 1):
+            mol1 = gto.M(atom=atom, unit='Bohr', basis='def2-svp', spin=spin, charge=spin, verbose=0)
+            nao, natm = mol1.nao, mol1.natm
+            mf1 = mol1.HF()
+            c = numpy.linalg.qr(rng.random((nao, nao)) - .5)[0]
+            noccs = list(mol1.nelec[:1+spin])
+            occ = [(numpy.arange(nao) < n) * (2. - spin) for n in noccs]
+            mo_energy = [numpy.where(o > 0, -.5, 1.) + numpy.arange(nao) * .2 for o in occ]
+            # a symmetric operator on the orbitals of each spin
+            m = rng.random((nao, nao)) - .5
+            m = (m + m.T) * (2. / numpy.linalg.norm(m + m.T, 2))
+            nov = [nao * n for n in noccs]
+            def fx(mo1):
+                x = (mo1 * 1.).reshape(len(mo1), -1)
+                p0 = 0
+                v = numpy.empty_like(x)
+                for n in nov:
+                    v[:,p0:p0+n] = lib.einsum('pq,xqi->xpi', m, x[:,p0:p0+n].reshape(len(x), nao, -1)
+                                              ).reshape(len(x), -1)
+                    p0 += n
+                return v
+            fx.memory = lambda nset: 0
+            h1 = [rng.random((natm, 3, nao, nao)) - .5 for _ in noccs]
+            h1 = [h + h.transpose(0,1,3,2) for h in h1]
+            one = (lambda v: v[0]) if spin == 0 else (lambda v: v)
+            module = rhf_hess if spin == 0 else uhf_hess
+            for natm_blk in (natm, natm // 3):
+                active = []
+                def cycle_line(log, t0, cycle, r, nactive, nset):
+                    active.append(nactive)
+                with mock.patch.object(rhf_hess, '_cphf_block_atoms', return_value=natm_blk), \
+                        mock.patch.object(cphf, '_cycle_line', cycle_line):
+                    tracemalloc.start()
+                    try:
+                        module.solve_mo1(mf1, one(mo_energy), one([c, c]), one(occ), one(h1), fx,
+                                         residual_tol=1e-4, second_order={}, verbose=0)
+                        peak = tracemalloc.get_traced_memory()[1] * 1e-6
+                    finally:
+                        tracemalloc.stop()
+                # beside the overlap derivatives in the AO basis: all of them and an atom's
+                peak -= 6 * nao**2 * 8e-6
+                nvec = sum(active) / (3*natm)
+                self.assertTrue(3.5 < nvec < 6.5, nvec)
+                args = 3*natm_blk, 3*(natm-natm_blk), nao, [nao]*len(noccs), noccs
+                # 1 - log10(tol) trial vectors per perturbation: with as many as there were
+                memory = rhf_hess._cphf_memory(*args, 10**(1-nvec), fx)
+                self.assertTrue(.93 < memory / peak < 1.1, memory / peak)
+                self.assertGreater(rhf_hess._cphf_memory(*args, 1e-4, fx), .93 * peak)
+
+    def test_hessian_blocks(self):
+        # the Hessian from several blocks of atoms, as max_memory leaves room for, and from one
+        atom = 'O 0 0 0; H 0 .76 .59; H 0 -.76 .59; O 0 0 -2.9; H 0 .3 -3.8; H 0 .5 -2.2'
+        for spin, xc in ((0, 'wb97m-v'), (1, 'wb97m-v'), (0, 'hf')):
+            mol1 = gto.M(atom=atom, basis='6-31g', spin=spin, charge=spin, verbose=0)
+            if xc == 'hf':
+                mf1 = mol1.HF()
+            else:
+                mf1 = (dft.UKS if spin else dft.RKS)(mol1, xc=xc)
+                mf1.grids.level = 0
+                mf1.nlcgrids.level = 0
+            mf1.conv_tol = 1e-11
+            mf1.kernel()
+            seen = []
+            block_atoms = rhf_hess._cphf_block_atoms
+            def spy(*args):
+                seen.append((args[-2], block_atoms(*args)))
+                return seen[-1][1]
+            def hess(**kwargs):
+                hobj = mf1.Hessian()
+                hobj.cphf_residual_tol = 1e-8
+                return hobj.hess_elec(**kwargs)
+            with mock.patch.object(rhf_hess, '_cphf_block_atoms', side_effect=spy), \
+                    mock.patch.object(rhf_hess, 'CPHF_MIN_ATOMS', 4):
+                ref = hess()
+                # by default the limit is the SCF object's
+                self.assertEqual(seen.pop(), (mf1.max_memory, 6))
+                with lib.temporary_env(mf1, max_memory=1):
+                    h = hess()
+                self.assertEqual(seen.pop(), (1, 3))
+                self.assertAlmostEqual(abs(h - ref).max(), 0, 8)
+                # an explicit one is taken as it is
+                h = hess(max_memory=2)
+                self.assertEqual(seen.pop(), (2, 3))
+                self.assertAlmostEqual(abs(h - ref).max(), 0, 8)
 
 if __name__ == '__main__':
     print('Full Tests for the memory of the CPHF response')

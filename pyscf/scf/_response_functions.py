@@ -88,6 +88,34 @@ def _cphf_chunk(mf, nset, nao, with_j, with_k, direct=None):
                                   nbatch * batch * 8 * nao**2 / 1e6)
     return min(nset, max(nbatch * batch, 16))
 
+def _vind_mo_memory(mf, nset, noccs, fused, max_memory, hybrid, with_nlc):
+    '''MB that vind_mo takes for nset densities beside its argument, the
+    products of that with the orbitals and its result: the largest of its
+    terms, which come one after another and release their arrays, each with
+    the least that it can do with where it goes by the memory left. noccs: the
+    occupied orbitals of each spin; fused, max_memory: those of the XC and VV10
+    responses, which go by the memory that was left when they were made.'''
+    mol = mf.mol
+    with_df = getattr(mf, 'with_df', None)
+    sgx_k = hasattr(with_df, 'get_k_mo')
+    # The terms that take the AO matrices of the densities, 4 per density: of
+    # a chunk of 16 (_cphf_chunk; the sums of the direct J/K call are as many
+    # again), or of all of them with a density-fitted SCF
+    ndm = nset * len(noccs)
+    if with_df is None:
+        ndm = min(ndm, 16) * 2
+    elif sgx_k:
+        ndm = min(ndm, 16)
+    memory = [ndm * 4 * mol.nao**2 * 8e-6, fused.mo_memory(nset, sum(noccs))]
+    if hybrid and sgx_k:
+        from pyscf.sgx.sgx_jk import k_mo_memory
+        memory.append(k_mo_memory(mol, nset, noccs, mf.direct_scf_tol))
+    if with_nlc and mf.do_nlc():
+        # Cannot import at top due to circular dependency
+        from pyscf.hessian.rks import vnlc_resp_mo_memory
+        memory.append(vnlc_resp_mo_memory(mf, nset, sum(noccs), max_memory))
+    return max(memory)
+
 def _gen_rhf_response(mf, mo_coeff=None, mo_occ=None, *, dm0=None,
                       singlet=None, hermi=0, max_memory=None, with_nlc=True,
                       grids=None):
@@ -439,6 +467,8 @@ def _gen_rhf_response(mf, mo_coeff=None, mo_occ=None, *, dm0=None,
                         by_chunks(_cphf_chunk(mf, nset, nao, False, True, k_done or None),
                                   k_nlc_xc, 'the terms from the density matrices')
                     return v1mo
+                vind_mo.memory = lambda nset: _vind_mo_memory(
+                    mf, nset, [nocc], fused, max_memory, hybrid, with_nlc)
                 vind.vind_mo = vind_mo
 
     else:  # HF
@@ -768,6 +798,8 @@ def _gen_uhf_response(mf, mo_coeff=None, mo_occ=None, *, dm0=None,
                             add(p0, p1, v1)
                             d = v1 = None
                     return v1mo
+                vind_mo.memory = lambda nset: _vind_mo_memory(
+                    mf, nset, [s[1] for s in shapes], fused, max_memory, hybrid, with_nlc)
                 vind.vind_mo = vind_mo
 
     elif with_j:

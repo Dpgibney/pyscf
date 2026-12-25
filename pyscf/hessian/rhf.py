@@ -87,12 +87,15 @@ def _cphf_residual_tol(hessobj):
 
 def hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
               mo1=None, mo_e1=None, h1ao=None,
-              atmlst=None, max_memory=4000, verbose=None):
+              atmlst=None, max_memory=None, verbose=None):
     log = logger.new_logger(hessobj, verbose)
     time0 = t1 = (logger.process_clock(), logger.perf_counter())
 
     mol = hessobj.mol
     mf = hessobj.base
+    # the limit of the process for the CPHF equations (solve_mo1), and that of the other terms
+    cphf_memory = mf.max_memory if max_memory is None else max_memory
+    if max_memory is None: max_memory = 4000
     if mo_energy is None: mo_energy = mf.mo_energy
     if mo_occ is None:    mo_occ = mf.mo_occ
     if mo_coeff is None:  mo_coeff = mf.mo_coeff
@@ -115,10 +118,10 @@ def hess_elec(hessobj, mo_energy=None, mo_coeff=None, mo_occ=None,
     if mo1 is None or mo_e1 is None:
         if h1occ is None:
             mo1, mo_e1 = hessobj.solve_mo1(mo_energy, mo_coeff, mo_occ, h1ao,
-                                           None, atmlst, max_memory, log)
+                                           None, atmlst, cphf_memory, log)
         else:
             mo1, mo_e1 = hessobj.solve_mo1(mo_energy, mo_coeff, mo_occ, h1ao,
-                                           None, atmlst, max_memory, log, h1occ=h1occ)
+                                           None, atmlst, cphf_memory, log, h1occ=h1occ)
         t1 = log.timer_debug1('solving MO1', *t1)
     # what takes the terms of these orbitals to second order in the residuals of the CPHF
     # equations, where the solve_mo1 of hessobj made them
@@ -154,12 +157,14 @@ class _H1aoFile:
     def __getitem__(self, ia):
         return self.file[str(ia)][()]
 
-def _h1ao_out_of_core(h1ao, max_memory, log):
-    '''h1ao, or _H1aoFile(h1ao) when the CPHF would not fit beside it: its dms
-    and responses take a few times the memory of h1ao. It is read only twice,
-    once for the CPHF and once for the contraction after it.'''
+def _h1ao_out_of_core(h1ao, max_memory, log, nspin=1):
+    '''h1ao (of one of nspin spins), or _H1aoFile(h1ao) when the CPHF equations
+    of all atoms would not fit beside it: they take 3 to 5 times the memory of
+    the h1ao of all spins (_cphf_memory), and solving them in more blocks takes
+    longer than the file. It is read only twice, once for the CPHF and once for
+    the contraction after it.'''
     size = sum(h.nbytes for h in h1ao if h is not None) / 1e6
-    if lib.current_memory()[0] + 3 * size < max_memory:
+    if lib.current_memory()[0] + 5 * size * nspin < max_memory:
         return h1ao
     log.debug('H1 of %d MB in a temporary file', size)
     return _H1aoFile(h1ao)
@@ -633,8 +638,60 @@ def _get_jk(mol, intor, comp, aosym, script_dms,
                 lib.hermi_triu(vs[k], hermi=hermi, inplace=True)
     return vs
 
+# The fewest atoms whose CPHF equations solve_mo1 solves together, also where their arrays do not fit under
+# max_memory: smaller blocks take more trial vectors per perturbation and more time for each, and save little
+# (_cphf_memory of a radical of 57 atoms: 3.7 GB for 8 atoms at a time, 3.0 GB for 4)
+CPHF_MIN_ATOMS = 8
+# The share of max_memory that the estimate of solve_mo1 may reach. It leaves out what the first evaluation of
+# a response function keeps, and freed memory that the process does not return.
+CPHF_MEMORY_SHARE = .95
+
+def _cphf_memory(nset, nsolved, nao, nmos, noccs, tol, fx):
+    '''MB that solve_mo1 adds to the process for the CPHF equations of nset perturbations, solved after those of
+    nsolved others, for nmos[s] orbitals of spin s of which noccs[s] are occupied and the response function fx.
+
+    A perturbation of the block takes, in the solver, five arrays [nmo,nocc] (H1, S1, H1 - S1 e, the orbitals
+    and their response), the residuals of the start and of the solution [nvir,nocc], and for each trial vector
+    that and the product of the operator with it [nvir,nocc] and the occupied rows of its response. There are
+    1 - log10(tol) trial vectors per perturbation, about: 3.8 to 5.4 at tol 1e-4 and 5.7 to 7.9 at 1e-6 for 24
+    perturbations or more, or all of a small molecule. Beside them a response has its argument twice, the
+    products of that with the orbitals and the result, [nmo,nocc] each, and what its terms take: fx.memory(nset),
+    or without that attribute the AO matrices of the densities, of J, K and their sums. A perturbation of the
+    others keeps its orbitals and energies and two arrays [nvir,nocc] (second_order of solve_mo1).'''
+    full = sum(nmo * nocc for nmo, nocc in zip(nmos, noccs))
+    vir = sum((nmo - nocc) * nocc for nmo, nocc in zip(nmos, noccs))
+    occ = sum(nocc**2 for nocc in noccs)
+    nvec = 1 - numpy.log10(tol)
+    memory = nset * (9 * full + 2 * vir + nvec * (2 * vir + occ)) + nsolved * (full + occ + 2 * vir)
+    fx_memory = getattr(fx, 'memory', None)
+    if fx_memory is None:
+        return (memory + 5 * nset * len(nmos) * nao**2) * 8e-6
+    return memory * 8e-6 + fx_memory(nset)
+
+def _cphf_block_atoms(natm, nao, nmos, noccs, tol, fx, max_memory, log):
+    '''How many of the natm atoms solve_mo1 takes at a time: those of the fewest blocks, as even as they can be,
+    with which the process stays within max_memory MB (_cphf_memory)'''
+    if natm <= CPHF_MIN_ATOMS:
+        return CPHF_MIN_ATOMS
+    now = lib.current_memory()[0]
+    whole = None
+    for nblock in range(1, natm+1):
+        n = -(-natm // nblock)
+        memory = _cphf_memory(3*n, 3*(natm-n), nao, nmos, noccs, tol, fx)
+        whole = whole or memory
+        if n <= CPHF_MIN_ATOMS or now + memory <= max_memory * CPHF_MEMORY_SHARE:
+            break
+    nblock = -(-natm // n)
+    line = 'about %d MB beside the %d MB resident, max_memory %d MB'
+    if nblock == 1:
+        log.info('CPHF equations of all %d atoms together: ' + line, natm, memory, now, max_memory)
+    else:
+        log.info('CPHF equations of %d atoms in %d blocks of up to %d: ' + line + ' (all together from %d MB)',
+                 natm, nblock, n, memory, now, max_memory, (now + whole) / CPHF_MEMORY_SHARE)
+    return n
+
 def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
-              fx=None, atmlst=None, max_memory=4000, verbose=None,
+              fx=None, atmlst=None, max_memory=None, verbose=None,
               max_cycle=50, level_shift=0, residual_tol=None, scale_trials=False,
               h1occ=None, two_level=None, second_order=None):
     '''Solve the first order equation
@@ -643,6 +700,10 @@ def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
         fx : function(dm_mo) => v1_mo
             A function to generate the induced potential.
             See also the function gen_vind.
+        max_memory : float
+            The limit of the process in MB, by default mf.max_memory. The
+            equations of as many atoms are solved together as fit under it
+            (_cphf_block_atoms); the fewer the blocks the less time they take
         residual_tol : float
             If set, solve with cphf.solve_residual to this tolerance, otherwise
             with cphf.solve to mf.conv_tol_cpscf. Hessian objects pass their
@@ -685,9 +746,9 @@ def solve_mo1(mf, mo_energy, mo_coeff, mo_occ, h1ao,
     def _ao2mo(mat):
         return numpy.asarray([reduce(numpy.dot, (mo_coeff.T, x, mocc)) for x in mat])
 
-    mem_now = lib.current_memory()[0]
-    max_memory = max(2000, max_memory*.9-mem_now)
-    blksize = max(2, int(max_memory*1e6/8 / (nmo*nocc*3*6)))
+    blksize = _cphf_block_atoms(len(atmlst), nao, [nmo], [nocc], residual_tol or mf.conv_tol_cpscf,
+                                fx if two_level is None else two_level[0],
+                                mf.max_memory if max_memory is None else max_memory, log)
     mo1s = [None] * mol.natm
     e1s = [None] * mol.natm
     aoslices = mol.aoslice_by_atom()
@@ -835,6 +896,8 @@ def gen_vind(mf, mo_coeff, mo_occ, xc_single=False):
         for i, x in enumerate(v1):
             v1vo[i] = reduce(numpy.dot, (mo_coeff.T, x, mocc))
         return v1vo
+    if vind_mo is not None:
+        fx.memory = vind_mo.memory
     return fx
 
 def hess_nuc(mol, atmlst=None):
@@ -1284,7 +1347,7 @@ class HessianBase(lib.StreamObject):
         return get_hcore
 
     def solve_mo1(self, mo_energy, mo_coeff, mo_occ, h1ao,
-                  fx=None, atmlst=None, max_memory=4000, verbose=None, h1occ=None):
+                  fx=None, atmlst=None, max_memory=None, verbose=None, h1occ=None):
         residual_tol = _cphf_residual_tol(self)
         # Direct SCF's integrals skip more for the smaller trial vectors of the
         # later cycles. SGX's K, with its absolute thresholds, needs them at
