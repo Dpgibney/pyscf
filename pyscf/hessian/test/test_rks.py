@@ -490,11 +490,11 @@ class KnownValues(unittest.TestCase):
         # the response function of the model itself: only where the solution of the cheap one
         # is short of the tolerance
         own = []
-        call = rhf_hess._LazyVind.__call__
+        call = rhf_hess._SumVind.__call__
         def counted(self, mo1):
             own.append(len(mo1))
             return call(self, mo1)
-        with mock.patch.object(rhf_hess._LazyVind, '__call__', counted):
+        with mock.patch.object(rhf_hess._SumVind, '__call__', counted):
             self.assertAlmostEqual(abs(hess(cphf_residual_tol=1e-9) - ref).max(), 0, 9)
             self.assertTrue(own)
             del own[:]

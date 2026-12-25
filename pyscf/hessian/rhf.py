@@ -797,18 +797,18 @@ def _take_second_order(hessobj, mo1):
         if first is not None and first is _first_array(mo1):
             return kept[1]
 
-class _LazyVind:
-    '''The response function gen_vind(*args), made when it is first called: that of a model, for
-    a solver that may not need it (the two-level CPHF)'''
-    def __init__(self, gen_vind, *args):
-        self.gen_vind = gen_vind
-        self.args = args
-        self.fx = None
+class _SumVind:
+    '''The response function of a model as that of a cheaper one plus what the model adds to it
+    (fx_cheap and fx_diff of the two-level CPHF): a response function made for the model would keep
+    a second XC kernel'''
+    def __init__(self, fx_cheap, fx_diff):
+        self.fx_cheap = fx_cheap
+        self.fx_diff = fx_diff
 
     def __call__(self, mo1):
-        if self.fx is None:
-            self.fx = self.gen_vind(*self.args)
-        return self.fx(mo1)
+        v1 = self.fx_cheap(mo1)
+        v1 += self.fx_diff(mo1).reshape(v1.shape)
+        return v1
 
 def gen_vind(mf, mo_coeff, mo_occ, xc_single=False):
     '''The response function of the CPHF equations. xc_single: the matrix
@@ -971,8 +971,7 @@ def _cphf_response(hessobj, gen_vind, fx, mo_coeff, mo_occ, residual_tol, verbos
     if hessobj.cphf_two_level and residual_tol is not None and gen_two_level is not None:
         two_level = gen_two_level(mf, mo_coeff, mo_occ, verbose, xc_single=xc_single)
     if two_level is not None:
-        # the model's own response function only if the solver asks for it
-        fx = _LazyVind(gen_vind, mf, mo_coeff, mo_occ, xc_single)
+        fx = _SumVind(*two_level)
     elif hessobj.sgx_response or xc_single:
         fx = gen_vind(mf, mo_coeff, mo_occ, xc_single)
     return fx, two_level
