@@ -347,7 +347,8 @@ class TDA(KTDBase):
             precond = self.get_precond(hdiag)
 
             if x0 is None:
-                x0k = self.get_init_guess(self._scf, kshift, self.nstates)
+                x0k = self.get_init_guess(
+                    self._scf, kshift, self.nstates + self.extra_guess)
             else:
                 x0k = x0[i]
 
@@ -486,7 +487,8 @@ class TDHF(KTDBase):
             precond = self.get_precond(hdiag)
 
             if x0 is None:
-                x0k = self.get_init_guess(self._scf, kshift, self.nstates)
+                x0k = self.get_init_guess(
+                    self._scf, kshift, self.nstates + self.extra_guess)
             else:
                 x0k = x0[i]
 

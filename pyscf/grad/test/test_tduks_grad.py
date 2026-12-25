@@ -178,7 +178,7 @@ class KnownValues(unittest.TestCase):
         dft.radi.ATOM_SPECIFIC_TREUTLER_GRIDS = cls.original_grids
 
     def test_tda_lda(self):
-        td = tdscf.TDA(mf_lda).run(nstates=nstates)
+        td = tdscf.TDA(mf_lda).run(nstates=nstates, conv_tol=1e-7)
         tdg = td.nuc_grad_method()
         g1 = tdg.kernel(td.xy[2])
         self.assertAlmostEqual(g1[0,2], -0.7944872119457362, 6)
@@ -189,7 +189,7 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual((e1[2]-e2[2])/.002, g1[0,2], 4)
 
     def test_tda_b88(self):
-        td = tdscf.TDA(mf_gga).run(nstates=nstates)
+        td = tdscf.TDA(mf_gga).run(nstates=nstates, conv_tol=1e-7)
         tdg = td.nuc_grad_method()
         g1 = tdg.kernel(state=3)
         self.assertAlmostEqual(g1[0,2], -0.8120037135120326, 6)

@@ -192,6 +192,7 @@ class KTDBase(TDBase):
         else:
             log.info('nstates = %d triplet', self.nstates)
         log.info('deg_eia_thresh = %.3e', self.deg_eia_thresh)
+        log.info('extra_guess = %d', self.extra_guess)
         log.info('kshift_lst = %s', self.kshift_lst)
         log.info('wfnsym = %s', self.wfnsym)
         log.info('conv_tol = %g', self.conv_tol)
@@ -339,7 +340,8 @@ class TDA(KTDBase):
             precond = self.get_precond(hdiag)
 
             if x0 is None:
-                x0k = self.get_init_guess(self._scf, kshift, self.nstates)
+                x0k = self.get_init_guess(
+                    self._scf, kshift, self.nstates + self.extra_guess)
             else:
                 x0k = x0[i]
 
@@ -492,7 +494,8 @@ class TDHF(KTDBase):
             precond = self.get_precond(hdiag)
 
             if x0 is None:
-                x0k = self.get_init_guess(self._scf, kshift, self.nstates)
+                x0k = self.get_init_guess(
+                    self._scf, kshift, self.nstates + self.extra_guess)
             else:
                 x0k = x0[i]
 
