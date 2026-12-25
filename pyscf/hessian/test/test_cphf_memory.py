@@ -398,6 +398,29 @@ class UKSKnownValues(unittest.TestCase):
                 self.assertAlmostEqual(abs(out[ia] - ref).max() / abs(ref).max(), 0, 12)
 
 
+class CPHFBlocks(unittest.TestCase):
+    '''How the arrays of the CPHF equations are divided under max_memory'''
+
+    def test_xc_passes(self):
+        # the sets of a pass of the XC response: as few passes as half of max_memory allows,
+        # and none with more sets than evenly divided they need
+        nao, nq = 100, 20
+        one = (numint.STREAMS_PER_THREAD * lib.num_threads() + 1) * nao * nq * 8e-6
+        fused = mock.Mock(spec=['max_memory', 'nao'], nao=nao)
+        chunk = numint._FusedXC.mo_chunk
+        for most in (.5, 1, 7, 16, 71, 1000):
+            fused.max_memory = 2 * (most + .5) * one
+            for nset in (0, 1, 2, 16, 17, 72, 87, 171):
+                n = chunk(fused, nset, nq)
+                self.assertTrue(1 <= n <= max(1, int(most + .5)))
+                passes = len(list(lib.prange(0, nset, n)))
+                self.assertEqual(passes, -(-nset // max(1, int(most + .5))))
+                if nset:
+                    self.assertEqual(n, -(-nset // passes))
+        fused.mo_chunk = lambda *args: chunk(fused, *args)
+        fused.max_memory = 2 * 71.5 * one
+        self.assertAlmostEqual(numint._FusedXC.mo_memory(fused, 87, nq), 44 * one, 9)
+
 if __name__ == '__main__':
     print('Full Tests for the memory of the CPHF response')
     unittest.main()

@@ -1480,12 +1480,19 @@ class _FusedXC:
             *self._args(ip0, ip1, 0 if xctype == 'LDA' else 1))
 
     def mo_chunk(self, nset, nq):
-        '''The number of sets rks_fxc_mo takes per pass over the grids: their
-        matrices v[k] Q, with STREAMS_PER_THREAD partial sums per thread in the
-        kernels, fit in half of max_memory'''
+        '''The number of sets rks_fxc_mo takes per pass over the grids: that of
+        the fewest passes, evened out, in which the matrices v[k] Q, with
+        STREAMS_PER_THREAD partial sums per thread in the kernels, fit in half
+        of max_memory'''
         nparts = STREAMS_PER_THREAD * lib.num_threads()
         n = self.max_memory*.5e6 / (8 * (nparts+1) * self.nao * nq)
-        return max(1, min(nset, int(n)))
+        npass = -(-nset // max(1, min(nset, int(n))))
+        return max(1, -(-nset // max(1, npass)))
+
+    def mo_memory(self, nset, nq):
+        '''MB of the partial sums of one pass of rks_fxc_mo for nset sets'''
+        nparts = STREAMS_PER_THREAD * lib.num_threads()
+        return self.mo_chunk(nset, nq) * (nparts+1) * self.nao * nq * 8e-6
 
     def lowrank_cheaper(self, xctype, r, nq, nset, nspin=1):
         '''Whether rks_fxc_mo in one kernel (VXCfused_fxc_lowrank, Q = B) takes
