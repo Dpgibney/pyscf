@@ -721,7 +721,7 @@ def _vv10_grid_response(td_grad, dmP, max_memory=2000, f_t=None):
 
     de = numpy.zeros((natm,3))
     # the weights
-    Gw = vv.full(rho * (vv.beta + vv.E) + f_rho * rhoP[0] + f_gamma * gammaP + S)
+    Gw = vv.full(vv.f_w + f_rho * rhoP[0] + f_gamma * gammaP + S)
     table = rks_hess._becke_radii_table(mol, grids)
     blksize = max(1000, int(max_memory*.1e6 / (8*natm*3)))
     for p0, p1 in lib.prange(0, vv.ngrids_full, blksize):

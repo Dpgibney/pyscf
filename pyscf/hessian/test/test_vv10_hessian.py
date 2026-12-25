@@ -16,7 +16,7 @@ import unittest
 import numpy as np
 import pyscf
 from pyscf import lib
-from pyscf.dft import rks
+from pyscf.dft import numint, rks
 from pyscf.hessian.rks import _get_vnlc_deriv1, _get_vnlc_deriv1_numerical, \
                               _get_enlc_deriv2, _get_enlc_deriv2_numerical
 
@@ -721,6 +721,61 @@ class KnownValues(unittest.TestCase):
                 hess.append(mf.Hessian().set(grid_response=True).kernel())
         assert abs(hess[0]).max() > .1
         assert 0 < abs(hess[1] - hess[0]).max() < 1e-9
+
+    def test_scaled_vv10(self):
+        # The factor of a scaled VV10 term (0.5*wb97x-v): the VV10 terms of the
+        # Hessian and the responses against those of wb97x-v at the same
+        # orbitals and on the same grids, which keep the VV10 data of the last
+        # call, and Hessians against differences of the gradient, RKS and UKS
+        from pyscf.hessian import rks as rks_hess
+        atom = 'O 0 0 .06; H 0 .76 -.49; H .1 -.77 -.47'
+        def make_ks(charge, xc):
+            ks = pyscf.M(atom=atom, basis='6-31g', charge=charge, spin=charge, verbose=0).KS(xc=xc)
+            ks.grids.atom_grid = (30, 110)
+            ks.nlcgrids.atom_grid = (20, 50)
+            ks.small_rho_cutoff = 0  # the same points at each geometry
+            ks.conv_tol = 1e-12
+            ks.conv_tol_grad = 1e-8
+            ks.run()
+            assert ks.converged
+            return ks
+
+        mf = make_ks(0, 'wb97x-v')
+        mol1, mo_coeff, mo_occ = mf.mol, mf.mo_coeff, mf.mo_occ
+        nao, nocc = mol1.nao, mol1.nelectron // 2
+        a = np.random.default_rng(1).standard_normal((3, nao, nocc))
+        dms = np.einsum('kpi,qi->kpq', a, mo_coeff[:,:nocc])
+        dms += dms.transpose(0,2,1)
+        def terms(xc):
+            ks = mf.copy().set(xc=xc)
+            res = []
+            for grid_response in (False, True):
+                hobj = ks.Hessian().set(grid_response=grid_response)
+                res.append(_get_enlc_deriv2(hobj, mo_coeff, mo_occ, 2000))
+                res.append(_get_vnlc_deriv1(hobj, mo_coeff, mo_occ, 2000))
+            with lib.temporary_env(numint, SWITCH_SIZE=0):  # the fused kernels
+                occ_out = np.zeros((mol1.natm, 3, nao, nocc))
+                res += [_get_vnlc_deriv1(hobj, mo_coeff, mo_occ, 2000, occ_out=occ_out), occ_out]
+            res.append(rks_hess.get_vnlc_resp(ks, mol1, mo_coeff, mo_occ, dms, 2000))
+            res.append(rks_hess.get_vnlc_resp_mo(ks, mol1, mo_coeff, mo_occ, a, 2000,
+                                                 np.zeros((3, mo_coeff.shape[1], nocc))))
+            return res
+        ref = terms('wb97x-v')
+        for x, y in zip(terms('0.5*wb97x-v'), ref):
+            assert abs(y).max() > 1e-4
+            assert abs(x - .5 * y).max() < 1e-13 * abs(y).max()
+
+        for charge in (0, 1):
+            mf = make_ks(charge, '0.5*wb97x-v')
+            hess = mf.Hessian().set(grid_response=True, cphf_residual_tol=1e-8).kernel()
+            grad = mf.Gradients().set(grid_response=True).as_scanner()
+            x0 = mf.mol.atom_coords()
+            g = []
+            for s in (1e-3, -1e-3):
+                x = x0.copy()
+                x[0,2] += s
+                g.append(grad(mf.mol.set_geom_(x, unit='Bohr', inplace=False))[1])
+            assert abs(hess[0,:,2] - (g[0] - g[1]) / 2e-3).max() < 2e-6
 
 if __name__ == "__main__":
     print("Full Tests for RKS Hessian with VV10")

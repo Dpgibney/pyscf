@@ -1102,11 +1102,15 @@ class _VV10HessData:
     '''The ground-state VV10 quantities on mf.nlcgrids that the analytical Hessian terms and the response
     use (Liang, Feng, Liu, Head-Gordon, JCP 158, 204109 (2023)), on the points where
     rho >= NLC_REMOVE_ZERO_RHO_GRID_THRESHOLD (mask): their coordinates, weights, atoms, rho, nabla rho,
-    omega, kappa, U, W, A, B, C, E, the derivatives of omega and kappa, and f_rho, f_gamma, the first
-    derivatives of the VV10 energy density (unweighted). _vv10_hess_data keeps it on the grids for the
-    calls with the same density and functional, the CPHF iterations of a Hessian among them.
+    omega, kappa, U, W, A, B, C, E, the derivatives of omega and kappa, and f_w, f_rho, f_gamma, the first
+    derivatives of the VV10 energy with respect to the weight, and to rho and gamma (unweighted), of each
+    point. _vv10_hess_data keeps it on the grids for the calls with the same density and functional, the
+    CPHF iterations of a Hessian among them.
+
+    fac is the factor of the VV10 term in the functional (0.5 in 0.5*wb97x-v). f_w, f_rho, f_gamma and all
+    that the methods return include it; beta, E, U, W, A, B, C, the arguments of the pair kernels, do not.
     '''
-    def __init__(self, mf, mol, dm0, nlc_pars, max_memory, grids=None):
+    def __init__(self, mf, mol, dm0, nlc_pars, max_memory, grids=None, fac=1):
         if grids is None:
             grids = mf.nlcgrids
         ni = mf._numint
@@ -1114,6 +1118,7 @@ class _VV10HessData:
         self.mol_data = tuple(x.copy() for x in _vv10_mol_key(mol))
         self.dm0 = dm0
         self.nlc_pars = nlc_pars
+        self.fac = fac
         kappa_prefactor = nlc_pars[0] * 1.5 * numpy.pi * (9 * numpy.pi)**(-1.0/6.0)
         C_in_omega = nlc_pars[1]
         self.beta = 0.03125 * (3.0 / nlc_pars[0]**2)**0.75
@@ -1154,11 +1159,19 @@ class _VV10HessData:
         self.dkappa_drho   = kappa_prefactor * (1.0/6.0) * rho**(-5.0/6.0)
         self.d2kappa_drho2 = kappa_prefactor * (-5.0/36.0) * rho**(-11.0/6.0)
 
+        self.f_w = rho * (self.beta + E)
         self.f_rho = self.beta + E + rho * (self.dkappa_drho * U + self.domega_drho * W)
         self.f_gamma = rho * self.domega_dgamma * W
+        self._scale_(self.f_w, self.f_rho, self.f_gamma)
 
-    def matches(self, mol, grids, dm0, nlc_pars):
-        return (grids.coords is self.coords_full and self.nlc_pars == nlc_pars and
+    def _scale_(self, *arrays):
+        '''Multiplies the arrays by the factor of the VV10 term, in place'''
+        if self.fac != 1:
+            for x in arrays:
+                x *= self.fac
+
+    def matches(self, mol, grids, dm0, nlc_pars, fac=1):
+        return (grids.coords is self.coords_full and self.nlc_pars == nlc_pars and self.fac == fac and
                 all(numpy.array_equal(a, b) for a, b in
                     zip(_vv10_mol_key(mol), self.mol_data)) and
                 numpy.array_equal(dm0, self.dm0))
@@ -1186,6 +1199,9 @@ class _VV10HessData:
                 lib.c_null_ptr() if d2e is None else d2e.ctypes.data_as(ctypes.c_void_p),
                 *[x.ctypes.data_as(ctypes.c_void_p) for x in sorted_],
                 offsets.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(n), ctypes.c_int(natm))
+        self._scale_(E, U, W)
+        if with_d2e:
+            self._scale_(d2e)
         euw = []
         for x in (E, U, W):
             y = numpy.zeros((natm*3,self.ngrids))
@@ -1214,6 +1230,7 @@ class _VV10HessData:
                 self.rho.ctypes.data_as(ctypes.c_void_p), self.omega.ctypes.data_as(ctypes.c_void_p),
                 self.kappa.ctypes.data_as(ctypes.c_void_p), ctypes.c_int(self.ngrids), ctypes.c_int(nd),
                 ctypes.c_int(bool(VV10_SINGLE_PRECISION)))
+        self._scale_(*euw)
         if keep:
             self._euw_weight1 = [x.copy() for x in euw]
         return euw
@@ -1245,6 +1262,7 @@ class _VV10HessData:
                 *[x.ctypes.data_as(ctypes.c_void_p) for x in args],
                 ctypes.c_int(self.ngrids), ctypes.c_int(ntrial),
                 ctypes.c_int(bool(VV10_SINGLE_PRECISION)))
+        self._scale_(f_rho_t, f_gamma_t)
         return f_rho_t, f_gamma_t
 
     def f_t_one(self, rho_t, gamma_t):
@@ -1265,6 +1283,7 @@ class _VV10HessData:
             libdft.VXC_vv10nlc_hessian_eval_f_t_one(
                 *[x.ctypes.data_as(ctypes.c_void_p) for x in out + list(args)],
                 ctypes.c_int(self.ngrids))
+        self._scale_(*out)
         return out
 
     def pair_motion(self, natm, al, dk, dw):
@@ -1283,6 +1302,7 @@ class _VV10HessData:
         sel = self.atm_idx >= 0
         for x in range(3):
             de[:,x] = numpy.bincount(self.atm_idx[sel], weights=V[x,sel], minlength=natm)
+        self._scale_(de)
         return de
 
     def _kernel_progress(self, label):
@@ -1330,12 +1350,13 @@ def _vv10_hess_data(mf, mol, dm0, max_memory, grids=None):
     nlc_coefs = mf._numint.nlc_coeff(xc_code)
     if len(nlc_coefs) != 1:
         raise NotImplementedError('Additive NLC')
-    nlc_pars = tuple(nlc_coefs[0][0])
+    nlc_pars, fac = nlc_coefs[0]
+    nlc_pars = tuple(nlc_pars)
     dm0 = numpy.asarray(numpy.asarray(dm0).real, dtype=numpy.double, order='C')
     data = getattr(grids, '_vv10_hess_data', None)
-    if data is None or not data.matches(mol, grids, dm0, nlc_pars):
+    if data is None or not data.matches(mol, grids, dm0, nlc_pars, fac):
         grids._vv10_hess_data = None  # releases the old arrays first
-        data = grids._vv10_hess_data = _VV10HessData(mf, mol, dm0, nlc_pars, max_memory, grids)
+        data = grids._vv10_hess_data = _VV10HessData(mf, mol, dm0, nlc_pars, max_memory, grids, fac)
     # for the progress lines of the pair kernels
     data._log = logger.Logger(mf.stdout, mf.verbose)
     return data
@@ -1573,7 +1594,7 @@ def _vv10_grid_response_terms(mf, mol, grids, vv, factors, drho_dA, dgamma_dA, u
 
     # E_ww: the second derivatives of the weights, and the first derivatives of the weights of both points
     table = _becke_radii_table(mol, grids)
-    dw, d2e = _becke_weight_derivs(mol, grids, 0, None, vv.full(vv.rho * (vv.beta + vv.E)), True, table)
+    dw, d2e = _becke_weight_derivs(mol, grids, 0, None, vv.full(vv.f_w), True, table)
     dw = numpy.ascontiguousarray(dw[:,:,vv.mask]).reshape(natm*3,ng)
     # the pair terms of the weights and of the motion of the points are those of the VV10 Fock matrix
     # derivative too (_get_vnlc_deriv1, after this in hess_elec): kept for it if they fit in memory

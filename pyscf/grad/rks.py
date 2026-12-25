@@ -191,7 +191,7 @@ def get_nlc_vxc_dm(ni, mol, grids, xc_code, dm, mo_coeff, mo_occ, max_memory=200
         wv[0] *= .5
         fused.dot_terms_q(ip0, ip1, wv[numpy.newaxis], terms, Q, g)
     # - sign because nabla_X = -nabla_x
-    return -g[0]
+    return -fac * g[0]
 
 def _get_vxc_veff(ks_grad, mol, dm):
     '''The XC part of get_veff, and the grid response exc1_grid'''
@@ -342,7 +342,7 @@ def get_nlc_vxc(ni, mol, grids, xc_code, dm, relativity=0, hermi=1,
             wv[0] *= .5
             fused.dot_terms(ip0, ip1, wv[numpy.newaxis], terms, vmat[numpy.newaxis])
         # - sign because nabla_X = -nabla_x
-        return None, -vmat
+        return None, -fac * vmat
 
     p1 = 0
     for ao, mask, weight, coords \
@@ -354,7 +354,7 @@ def get_nlc_vxc(ni, mol, grids, xc_code, dm, relativity=0, hermi=1,
 
     exc = None
     # - sign because nabla_X = -nabla_x
-    return exc, -vmat
+    return exc, -fac * vmat
 
 def _make_dR_dao_w(ao, wv):
     #:aow = numpy.einsum('npi,p->npi', ao[1:4], wv[0])
@@ -624,7 +624,7 @@ def get_nlc_vxc_full_response(ni, mol, grids, xc_code, dms, relativity=0, hermi=
         excsum[atm_id] += 2 * numpy.einsum('xij,ji->x', vtmp, dms)
         excsum[atm_id] += numpy.einsum('r,rx->x', rho[0]*weight, egrad)
     # - sign because nabla_X = -nabla_x
-    return excsum, -vmat
+    return fac * excsum, -fac * vmat
 
 
 def _grid_response_reciprocal(x):

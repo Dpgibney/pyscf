@@ -361,6 +361,11 @@ class KnownValues(unittest.TestCase):
         dg = _check_grid_response(self, 'wb97m-v', nlcgrids=(14, 50))
         self.assertTrue(abs(dg[0,2]) > 1e-5)
 
+    def test_grid_response_scaled_vv10(self):
+        # the factor of a scaled VV10 term
+        dg = _check_grid_response(self, '0.5*wb97x-v', nlcgrids=(14, 50))
+        self.assertTrue(abs(dg[0,2]) > 1e-5)
+
     def test_grid_response_ground_state_limit(self):
         _check_ground_state_limit(self, 'wb97x-v')
 

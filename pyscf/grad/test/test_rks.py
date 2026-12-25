@@ -16,7 +16,7 @@
 import unittest
 import numpy
 from pyscf import gto, dft, lib
-from pyscf.dft import radi, gen_grid
+from pyscf.dft import radi, gen_grid, numint
 from pyscf.grad import rks
 try:
     from pyscf.dispersion import dftd3, dftd4
@@ -409,6 +409,36 @@ class KnownValues(unittest.TestCase):
         mf.kernel()
         g = mf.nuc_grad_method().set().kernel()
         self.assertAlmostEqual(lib.fp(g), -0.03202508099735074, 5)
+
+    def test_scaled_nlc(self):
+        # The factor of a scaled VV10 term (0.5*wb97x-v): the VV10 terms against
+        # those of wb97x-v at the same density and grids, and the gradient with
+        # the grid response against differences of the energy, for RKS and UKS
+        mf = mol.RKS(xc='wb97x-v')
+        mf.nlcgrids.level = 0
+        mf.kernel()
+        dm = mf.make_rdm1()
+        def terms(xc):
+            args = mf._numint, mol, mf.nlcgrids, xc, dm
+            res = [rks.get_nlc_vxc(*args)[1], rks.get_nlc_vxc_dm(*args, mf.mo_coeff, mf.mo_occ),
+                   *rks.get_nlc_vxc_full_response(*args)]
+            with lib.temporary_env(numint, SWITCH_SIZE=0):  # the fused kernels
+                return res + [rks.get_nlc_vxc(*args)[1]]
+        for x, y in zip(terms('0.5*wb97x-v'), terms('wb97x-v')):
+            self.assertTrue(abs(y).max() > 1e-5)
+            self.assertAlmostEqual(abs(x - .5*y).max(), 0, 14)
+
+        for charge in (0, 1):
+            mol1 = mol.copy()
+            mol1.build(False, False, charge=charge, spin=charge)
+            mf = mol1.KS(xc='0.5*wb97x-v').set(conv_tol=1e-12)
+            mf.nlcgrids.level = 0
+            mf.kernel()
+            g = mf.nuc_grad_method().set(grid_response=True).kernel()
+            mf_scanner = mf.as_scanner()
+            e1 = mf_scanner(mol1.set_geom_('O  0. 0. 0.001; 1  0. -0.757 0.587; 1  0. 0.757 0.587'))
+            e2 = mf_scanner(mol1.set_geom_('O  0. 0. -.001; 1  0. -0.757 0.587; 1  0. 0.757 0.587'))
+            self.assertAlmostEqual(g[0,2], (e1-e2)/2e-3*lib.param.BOHR, 5)
 
     def test_finite_diff_rks_grad_mgga(self):
         mf = mol.RKS().run(xc='m06l', conv_tol=1e-12)
