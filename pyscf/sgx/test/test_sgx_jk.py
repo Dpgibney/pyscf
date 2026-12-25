@@ -464,6 +464,71 @@ class ManyDensities(unittest.TestCase):
         self.assertGreater(peak, held + 1.5 * block)
         self.assertLess(peak, held + 2.5 * block)
 
+    def test_k_mo_block_memory(self):
+        # the blocks of points of K from the factors of the densities: beside the arrays that
+        # get_k_mo makes before its first block they fit in what max_memory leaves, and in
+        # MANY_BLOCK_MEMORY where that is less; the same K from blocks of any size
+        import tracemalloc
+        mol = gto.M(atom=WATER_CLUSTER, basis='def2-svp', verbose=0)
+        nao = mol.nao
+        nocc = (9, 7)
+        nset = 24
+        rng = numpy.random.default_rng(6)
+        mo_coeff = [numpy.linalg.qr(rng.random((nao, nao)) - .5)[0] for _ in nocc]
+        mocc = [c[:,:n].copy() for c, n in zip(mo_coeff, nocc)]
+        a = [(rng.random((nset, nao, n)) - .5) * .1 for n in nocc]
+        mf = dft.UKS(mol, xc='b3lyp').RIJCOSX()
+        sgx_obj = mf.with_df
+        sgx_obj.build(level=1)
+        mf._nsteps_direct = 0
+        mf._in_scf = False
+        # few densities on the whole grid in one block: the AO values are kept
+        sgx_obj.get_jk(numpy.eye(nao), with_j=False)
+        sgxdat = sgx_obj._pjs_data
+        ngrids = sgx_obj.grids.weights.size
+        self.assertEqual(sgxdat._ao_on_grids.size, ngrids * nao)
+
+        blksizes = []
+        get_loop_data = sgxdat.get_loop_data
+        def spy(*args, **kwargs):
+            out = get_loop_data(*args, **kwargs)
+            blksizes.append(out[-1])
+            return out
+        def k_mo(max_memory, most=4000):
+            '''K, the points of a block and the peak of numpy's allocations in MB'''
+            del blksizes[:]
+            with lib.temporary_env(sgxdat, max_memory=max_memory, get_loop_data=spy), \
+                    lib.temporary_env(sgx_jk, MANY_BLOCK_MEMORY=most), \
+                    lib.temporary_env(lib, current_memory=lambda: (1000., 1000.)):
+                tracemalloc.start()
+                try:
+                    vk = sgx_obj.get_k_mo(a, mocc, mo_coeff, 1e-13)
+                    peak = tracemalloc.get_traced_memory()[1] * 1e-6
+                finally:
+                    tracemalloc.stop()
+            self.assertEqual(len(blksizes), 1)
+            return vk, blksizes[0], peak
+
+        ref, blksize, _ = k_mo(1e6)
+        self.assertEqual(blksize, ngrids)
+        self.assertIsNone(sgxdat._ao_on_grids)
+        batch = (2 + 2 * 2 * nset) * nao * sgx_jk.SGX_BLKSIZE * 8e-6
+        self.assertGreater(ngrids, 5 * sgx_jk.SGX_BLKSIZE)
+        # the least: one batch of points, also without any memory
+        least = sgx_jk.k_mo_memory(mol, nset, nocc)
+        for max_memory, most, nbatch in ((1000 + least, 4000, 1), (0, 4000, 1),
+                                         (1000 + least + 2.1 * batch, 4000, 3),
+                                         (1e6, 2.1 * batch, 2)):
+            vk, blksize, peak = k_mo(max_memory, most)
+            # the shell pairs above the screening are not more than those that overlap
+            self.assertIn(blksize // sgx_jk.SGX_BLKSIZE, (nbatch, nbatch + 1))
+            if max_memory == 1e6:
+                self.assertEqual(blksize, 2 * sgx_jk.SGX_BLKSIZE)
+            elif max_memory > 0:
+                self.assertLess(1000 + peak, max_memory + sum(v.nbytes for v in vk) * 1e-6)
+            for v, r in zip(vk, ref):
+                self.assertAlmostEqual(abs(v - r).max(), 0, 12)
+
 if __name__ == "__main__":
     print("Full Tests for sgx_jk")
     unittest.main()

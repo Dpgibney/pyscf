@@ -471,10 +471,13 @@ class SGXData:
         self._this.mbar_bi = None
         self._this.full_f_bi = None
 
-    def get_loop_data(self, nset=1, with_pair_mask=True, grad=False):
+    def get_loop_data(self, nset=1, with_pair_mask=True, grad=False, held=0, most=None):
         """
         Get all the info we need to loop over grids, i.e.
         nbins, screen_index (mask), pair_mask, ao_loc, and the block size.
+        The arrays of a block of points fit in what is left under max_memory
+        beside the held MB that the caller is about to allocate, and in most
+        MB if that is given.
         """
         mol = self.mol
         grids = self.grids
@@ -491,7 +494,9 @@ class SGXData:
                                     dtype=numpy.uint8)
             non0tab[:] = NBINS + 1  # Corresponding to AO value ~= 1
         screen_index = non0tab
-        max_memory = self.max_memory - lib.current_memory()[0]
+        max_memory = self.max_memory - lib.current_memory()[0] - held
+        if most is not None:
+            max_memory = min(max_memory, most)
         if grad:
             # We need ~4 ao copes (ao, dx, dy, dz), plus 2 temporary arrays
             # along with gv, dgv, and fg: the arrays a block ends with, 6 + 5 nset
@@ -1154,6 +1159,41 @@ def _same_dm(a, b):
 # as matrix products over all densities
 SGX_MANY_DM_MIN = 8
 
+# The most memory (MB) of the arrays F and G of a block of points in _get_k_only_many from the factors of
+# the densities. Its time does not depend on the size of a block from about this on (within 2% on caffeine
+# with 72 densities and on two radicals of 16 and 57 atoms with 96 and 174, 8 threads; blocks of one batch of
+# points took 4 to 21% more, and arrays of 9 and 12 GB 6 and 17% more on the radicals).
+MANY_BLOCK_MEMORY = 4000
+
+def _many_k_held(mol, nsets, noccs, pairs):
+    '''MB that _get_k_only_many holds beside the arrays of a block of points,
+    for groups of nsets[i] densities (multiples of 8): with noccs the factors
+    of the densities and the two MO blocks of K (noccs[i] occupied orbitals),
+    otherwise the densities and K in the AO basis; and what the driver
+    allocates, the integrals of the shell pairs of one batch of points and, for
+    each thread, those of a point with both triangles. pairs [nbas,nbas]: the
+    shell pairs that the screening can leave in a batch.'''
+    nao = mol.nao
+    if noccs is None:
+        held = 2 * nao**2 * sum(nsets)
+    else:
+        held = 4 * nao * sum(n * nocc for n, nocc in zip(nsets, noccs))
+    ao_loc = mol.ao_loc_nr()
+    dims = ao_loc[1:] - ao_loc[:-1]
+    npair = numpy.einsum('i,ij,j->', dims, numpy.tril(pairs), dims, dtype=float)
+    held += npair * (SGX_BLKSIZE + 2 * lib.num_threads())
+    return held * 8e-6
+
+def k_mo_memory(mol, nset, noccs, direct_scf_tol=1e-13):
+    '''MB that get_k_mo takes at the least, with blocks of one batch of points,
+    beside its arguments and its result: for nset densities of each group,
+    noccs[i] the occupied orbitals of group i. An upper bound of that: the
+    shell pairs of a batch are taken to be all those that overlap.'''
+    nsets = [(nset + 7) // 8 * 8] * len(noccs)
+    pairs = mol.get_overlap_cond() < -numpy.log(max(direct_scf_tol, 1e-100))
+    block = (2 + 2 * sum(nsets)) * mol.nao * SGX_BLKSIZE * 8e-6
+    return _many_k_held(mol, nsets, noccs, pairs) + block
+
 def _get_k_only_many(sgx, dms, hermi, direct_scf_tol, factors=None):
     '''get_k_only for many density matrices (nset, nao, nao): for each block of
     points, F[g,j,x] = sum_i X_i(g) (P dm_x)_ij and K'[i,j,x] += sum_g X_i(g)
@@ -1197,7 +1237,17 @@ def _get_k_only_many(sgx, dms, hermi, direct_scf_tol, factors=None):
     nsets_pad = [(n + 7) // 8 * 8 for n in nsets]
     ngroup = len(nsets)
     ngrids = grids.weights.size
-    loop_data = sgxdat.get_loop_data(nset=sum(nsets_pad), with_pair_mask=False)
+    # The AO values that get_k_only keeps for its builds of few densities
+    for data in (sgxdat, getattr(sgxdat, '_share', None)):
+        if data is not None:
+            data._ao_on_grids = data._f_on_grids = None
+    # The arrays made below are not in the resident memory yet. From the
+    # density matrices every block copies whole AO matrices: there the blocks
+    # are as large as the memory allows.
+    held = _many_k_held(mol, nsets_pad, None if groups is None else [g[1].shape[1] for g in groups],
+                        sgxdat._mbar_ij > direct_scf_tol)
+    loop_data = sgxdat.get_loop_data(nset=sum(nsets_pad), with_pair_mask=False, held=held,
+                                     most=None if groups is None else MANY_BLOCK_MEMORY)
     nbins, screen_index, pair_mask, ao_loc, blksize = loop_data
     ao_loc = numpy.asarray(ao_loc, dtype=numpy.int32)
     proj = sgxdat._overlap_correction_matrix
